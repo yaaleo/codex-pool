@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""codex-pool：把多个 Codex 席位（每个一个独立 CODEX_HOME）缝成一个池子。
+
+  python3 codex_pool.py init seat1 seat2 seat3        建席位目录
+  python3 codex_pool.py login seat1 [--device-auth]   给某个席位登录
+  python3 codex_pool.py status [--check]              看各席位账号 / 冷却 / 禁用
+  python3 codex_pool.py run "任务" [-- codex exec 参数]  跑任务，撞限额自动换席位
+  python3 codex_pool.py reset [seat...]               清掉冷却 / 禁用标记
+
+调度规则：按 init 的顺序取第一个可用席位（默认一直用 seat1）；
+撞到用量上限 / 429 → 该席位进冷却，任务在下一个席位上 resume 接着跑；
+401 / 登录失效 → 该席位标记禁用，等你重新 login。
+
+环境变量：CODEX_POOL_ROOT（默认 ~/.codex-pool）、CODEX_BIN（codex 可执行文件路径）
+"""
+import argparse
+import base64
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+ROOT = Path(os.environ.get("CODEX_POOL_ROOT", str(Path.home() / ".codex-pool"))).expanduser()
+SEATS_DIR = ROOT / "seats"
+SHARED_DIR = ROOT / "shared"
+STATE_FILE = ROOT / "state.json"
+LOCK_FILE = ROOT / "state.lock"
+APP_BUNDLED_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+
+EXIT_ALL_COOLING = 75  # EX_TEMPFAIL：所有席位都在冷却
+MIN_COOLDOWN = 60
+RESET_MARGIN = 30
+DEFAULT_RESUME_PROMPT = (
+    "上一轮因为账号用量限制被中断了。请检查当前工作区状态，从中断的地方继续完成原任务，不要重复已完成的步骤。"
+)
+
+LIMIT_RE = re.compile(r"usage limit|usage_limit|credits?_depleted|purchase more credits|quota", re.I)
+RATE_RE = re.compile(r"\b429\b|too many requests|rate.?limit", re.I)
+AUTH_RE = re.compile(
+    r"\b401\b|unauthorized|refresh.?token|log ?in again|sign in again|not logged in|re-?authenticat|token (has )?expired",
+    re.I,
+)
+
+
+def log(msg):
+    print(f"[pool {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def fmt_ts(ts):
+    return dt.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+
+
+def codex_bin():
+    b = os.environ.get("CODEX_BIN") or shutil.which("codex")
+    if not b and os.path.exists(APP_BUNDLED_CODEX):
+        b = APP_BUNDLED_CODEX
+    if not b:
+        sys.exit("找不到 codex。装一下 `npm i -g @openai/codex`，或设 CODEX_BIN=/path/to/codex")
+    return b
+
+
+def seat_home(name):
+    return SEATS_DIR / name
+
+
+def seat_env(name):
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(seat_home(name))
+    # 环境里的 API key 会盖过席位自己的 ChatGPT 登录，去掉
+    for k in ("OPENAI_API_KEY", "CODEX_API_KEY"):
+        env.pop(k, None)
+    return env
+
+
+# ---------------- 状态文件（带文件锁，可多个任务并发跑） ----------------
+
+@contextlib.contextmanager
+def locked_state():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            st = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+        except json.JSONDecodeError:
+            st = {}
+        st.setdefault("order", [])
+        st.setdefault("seats", {})
+        yield st
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, indent=2, ensure_ascii=False))
+        os.replace(tmp, STATE_FILE)
+
+
+def pick_seat(st, now):
+    for name in st["order"]:
+        s = st["seats"].get(name, {})
+        if s.get("disabled") or s.get("cooldown_until", 0) > now:
+            continue
+        return name
+    return None
+
+
+def earliest_ready(st):
+    ts = [
+        st["seats"].get(n, {}).get("cooldown_until", 0)
+        for n in st["order"]
+        if not st["seats"].get(n, {}).get("disabled")
+    ]
+    return min(ts) if ts else None
+
+
+# ---------------- 限流识别 & 解析恢复时间 ----------------
+
+def classify(msg):
+    if not msg:
+        return "other"
+    if LIMIT_RE.search(msg):
+        return "limit"
+    if RATE_RE.search(msg):
+        return "rate"
+    if AUTH_RE.search(msg):
+        return "auth"
+    return "other"
+
+
+_UNIT_SECS = {"ms": 0.001, "d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def parse_reset(msg, now=None):
+    """从 codex 的报错里抠出恢复时间，返回 epoch 秒；抠不到返回 None。
+
+    见过的写法：'... or try again at 3:45 PM.' / 'try again at Dec 5th, 2026 3:45 PM.' /
+    'Please try again in 1h 20m' / 'try again in 2 hours 13 minutes'
+    """
+    if not msg:
+        return None
+    now = now or time.time()
+    text = msg.replace(" ", " ").replace("\xa0", " ")
+
+    m = re.search(r"try again in ([^.\n]+(?:\.\d+[^.\n]*)?)", text, re.I)
+    if m:
+        total = 0.0
+        for num, unit in re.findall(
+            r"(\d+(?:\.\d+)?)\s*(ms|d(?:ays?)?|h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)\b",
+            m.group(1),
+            re.I,
+        ):
+            u = unit.lower()
+            total += float(num) * _UNIT_SECS["ms" if u == "ms" else u[0]]
+        if total > 0:
+            return now + total
+
+    m = re.search(r"try again at (.+?)(?:\.\s|\.?\s*$)", text, re.I)
+    if m:
+        s = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", m.group(1).strip())
+        s = re.sub(r"\s+at\s+", " ", s)
+        s = re.sub(r"\s+", " ", s)
+        today = dt.datetime.fromtimestamp(now)
+        for fmt, kind in (
+            ("%I:%M %p", "time"),
+            ("%H:%M", "time"),
+            ("%b %d, %Y %I:%M %p", "full"),
+            ("%B %d, %Y %I:%M %p", "full"),
+            ("%b %d %I:%M %p", "noyear"),
+            ("%d %b %Y %H:%M", "full"),
+            ("%Y-%m-%d %H:%M", "full"),
+        ):
+            try:
+                t = dt.datetime.strptime(s, fmt)
+            except ValueError:
+                continue
+            if kind == "time":
+                t = today.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+                if t.timestamp() <= now:
+                    t += dt.timedelta(days=1)
+            elif kind == "noyear":
+                t = t.replace(year=today.year)
+                if t.timestamp() <= now:
+                    t = t.replace(year=today.year + 1)
+            return t.timestamp()
+    return None
+
+
+# ---------------- 会话文件搬家（让另一个席位能 resume） ----------------
+
+def find_rollout(home, thread_id):
+    for base in ("sessions", "archived_sessions"):
+        d = Path(home) / base
+        if d.is_dir():
+            hits = sorted(d.rglob(f"rollout-*{thread_id}.jsonl"), key=lambda p: p.stat().st_mtime)
+            if hits:
+                return hits[-1]
+    return None
+
+
+def copy_rollout(src_home, dst_home, thread_id):
+    src = find_rollout(src_home, thread_id)
+    if not src:
+        return False
+    rel = src.relative_to(Path(src_home))
+    dst = Path(dst_home) / "sessions" / Path(*rel.parts[1:])
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    return True
+
+
+# ---------------- 跑一次 codex exec ----------------
+
+def render_item(item):
+    t = item.get("type")
+    if t == "agent_message" and item.get("text"):
+        print(item["text"], flush=True)
+    elif t == "command_execution":
+        print(f"  $ {item.get('command', '')}  (exit {item.get('exit_code')})", file=sys.stderr, flush=True)
+    elif t == "file_change":
+        paths = ", ".join(c.get("path", "?") for c in item.get("changes", []))
+        print(f"  ✎ {paths}", file=sys.stderr, flush=True)
+
+
+def run_codex(cmd, env, raw, verbose):
+    p = subprocess.Popen(
+        cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, bufsize=1,
+    )
+    err_tail = deque(maxlen=50)
+
+    def drain_stderr():
+        for line in p.stderr:
+            err_tail.append(line.rstrip("\n"))
+            if verbose:
+                sys.stderr.write(line)
+
+    th = threading.Thread(target=drain_stderr, daemon=True)
+    th.start()
+
+    res = {"thread_id": None, "failed": None, "last_error": None}
+    try:
+        for line in p.stdout:
+            if raw:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            t = ev.get("type")
+            if t == "thread.started":
+                res["thread_id"] = ev.get("thread_id")
+            elif t == "turn.failed":
+                res["failed"] = (ev.get("error") or {}).get("message") or "turn.failed"
+            elif t == "error":
+                m = ev.get("message") or ""
+                if not m.startswith("Reconnecting"):
+                    res["last_error"] = m
+            elif t == "item.completed" and not raw:
+                render_item(ev.get("item") or {})
+        rc = p.wait()
+    except KeyboardInterrupt:
+        p.terminate()
+        p.wait()
+        raise
+    th.join(timeout=2)
+    res["rc"] = rc
+    res["stderr"] = "\n".join(err_tail)
+    return res
+
+
+def strip_flag(args, flag):
+    return [a for a in args if a != flag]
+
+
+def cmd_run(a):
+    if a.prompt_file:
+        prompt = Path(a.prompt_file).read_text()
+    elif a.prompt == "-":
+        prompt = sys.stdin.read()
+    else:
+        prompt = a.prompt
+    if not prompt:
+        sys.exit("需要任务内容：run \"...\" 或 run - < task.txt 或 --prompt-file")
+
+    extra = strip_flag(a.codex_args, "--json")
+    codex = codex_bin()
+
+    thread_id = None      # 中断时要接着跑的会话
+    thread_home = None    # 最新版会话文件所在的席位目录
+    restarted = False
+    attempts = 0
+
+    while True:
+        with locked_state() as st:
+            if not st["order"]:
+                sys.exit("池子是空的，先 init 再 login")
+            max_attempts = a.max_attempts or 3 * len(st["order"])
+            now = time.time()
+            seat = pick_seat(st, now)
+            ready = earliest_ready(st)
+            if seat:
+                st["seats"].setdefault(seat, {})["last_used"] = now
+
+        if seat is None:
+            if ready is None:
+                log("所有席位都被禁用了（多半是登录失效），先 status 看看再 login")
+                return 1
+            if not a.wait:
+                log(f"所有席位都在冷却，最早 {fmt_ts(ready)} 恢复。加 --wait 可以自动等")
+                return EXIT_ALL_COOLING
+            wait_s = max(5, ready - time.time())
+            log(f"所有席位都在冷却，睡到 {fmt_ts(ready)}（{int(wait_s // 60)} 分钟）")
+            time.sleep(wait_s)
+            continue
+
+        attempts += 1
+        if attempts > max_attempts:
+            log(f"已经换了 {attempts - 1} 次席位还没跑完，停下")
+            return 1
+
+        home = seat_home(seat)
+        resuming = thread_id is not None
+        if resuming and thread_home and Path(thread_home) != home:
+            if not copy_rollout(thread_home, home, thread_id):
+                log("找不到上一个席位的会话文件（是不是加了 --ephemeral？），改为从头重跑")
+                resuming = False
+                thread_id = None
+
+        cmd = [codex, "exec", *extra, "--json"]
+        if resuming:
+            cmd += ["resume", thread_id, a.resume_prompt]
+            log(f"→ {seat}：resume 会话 {thread_id[:8]}…")
+        else:
+            cmd += (["--", prompt] if prompt.startswith("-") else [prompt])
+            log(f"→ {seat}：开始任务")
+
+        res = run_codex(cmd, seat_env(seat), a.raw, a.verbose)
+        if res["thread_id"]:
+            thread_id, thread_home = res["thread_id"], home
+
+        if res["rc"] == 0 and not res["failed"]:
+            with locked_state() as st:
+                s = st["seats"].setdefault(seat, {})
+                s["last_ok"] = time.time()
+                s.pop("last_error", None)
+            log(f"✓ 完成（席位 {seat}，会话 {thread_id}）")
+            return 0
+
+        msg = res["failed"] or res["last_error"] or res["stderr"] or f"exit {res['rc']}"
+        kind = classify(msg)
+
+        if kind in ("limit", "rate"):
+            reset = parse_reset(msg)
+            default = a.limit_cooldown if kind == "limit" else a.rate_cooldown
+            until = max(reset + RESET_MARGIN, time.time() + MIN_COOLDOWN) if reset else time.time() + default
+            with locked_state() as st:
+                s = st["seats"].setdefault(seat, {})
+                s["cooldown_until"] = until
+                s["last_error"] = msg[:300]
+            what = "用量上限" if kind == "limit" else "429 限流"
+            log(f"✗ {seat} 撞到{what}，冷却到 {fmt_ts(until)}{'' if reset else '（没解析到恢复时间，用默认值）'}，换下一个席位")
+            continue
+
+        if kind == "auth":
+            with locked_state() as st:
+                s = st["seats"].setdefault(seat, {})
+                s["disabled"] = True
+                s["last_error"] = msg[:300]
+            log(f"✗ {seat} 登录失效，已禁用。修复：python3 {sys.argv[0]} login {seat}")
+            continue
+
+        if resuming and not restarted:
+            restarted = True
+            thread_id = None
+            log(f"resume 失败（{msg[:160]}），在 {seat} 上从头重跑一次")
+            attempts -= 1
+            continue
+
+        log(f"✗ 任务失败（不是限流，不换席位）：{msg[:500]}")
+        return res["rc"] or 1
+
+
+# ---------------- 管理命令 ----------------
+
+def read_identity(name):
+    p = seat_home(name) / "auth.json"
+    if not p.exists():
+        return None
+    try:
+        d = json.loads(p.read_text())
+    except Exception:
+        return {"error": "auth.json 读不了"}
+    if d.get("OPENAI_API_KEY") and not d.get("tokens"):
+        return {"email": "(API key)", "plan": "api"}
+    tok = (d.get("tokens") or {}).get("id_token") or ""
+    try:
+        payload = tok.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        auth = claims.get("https://api.openai.com/auth") or {}
+        return {
+            "email": claims.get("email"),
+            "plan": auth.get("chatgpt_plan_type"),
+            "workspace": (auth.get("chatgpt_account_id") or "")[:8],
+        }
+    except Exception:
+        return {"email": "?", "plan": d.get("auth_mode")}
+
+
+def cmd_init(a):
+    SEATS_DIR.mkdir(parents=True, exist_ok=True)
+    SHARED_DIR.mkdir(parents=True, exist_ok=True)
+    shared_cfg = SHARED_DIR / "config.toml"
+    if a.config_from:
+        shutil.copy2(Path(a.config_from).expanduser(), shared_cfg)
+    elif not shared_cfg.exists():
+        shared_cfg.write_text("# 所有席位共用的 codex 配置（model、sandbox 等）\n")
+    with locked_state() as st:
+        for name in a.seats:
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+                sys.exit(f"席位名只能用字母数字 . _ -：{name}")
+            home = seat_home(name)
+            home.mkdir(parents=True, exist_ok=True)
+            link = home / "config.toml"
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to(shared_cfg)
+            if name not in st["order"]:
+                st["order"].append(name)
+            st["seats"].setdefault(name, {})
+        order = list(st["order"])
+    print(f"池子在 {ROOT}，席位顺序：{' → '.join(order)}")
+    print("下一步给每个席位登录，例如：")
+    for n in a.seats:
+        print(f"  python3 {sys.argv[0]} login {n}")
+
+
+def cmd_login(a):
+    home = seat_home(a.seat)
+    if not home.is_dir():
+        sys.exit(f"没有席位 {a.seat}，先 init {a.seat}")
+    if a.device_auth:
+        print("用设备码登录：把打印出的链接复制到【无痕窗口】，登录这个席位对应的账号。")
+    else:
+        print("会弹浏览器授权。注意浏览器里当前登录的 ChatGPT 账号就是会被绑定的账号，\n"
+              "多账号时建议把授权链接复制到无痕窗口打开，或者用 --device-auth。")
+    rc = subprocess.call([codex_bin(), "login", *(["--device-auth"] if a.device_auth else [])],
+                         env=seat_env(a.seat))
+    ident = read_identity(a.seat)
+    if ident:
+        print(f"{a.seat} 现在登录的是：{ident.get('email')}（{ident.get('plan')}）")
+        with locked_state() as st:
+            s = st["seats"].setdefault(a.seat, {})
+            s.pop("disabled", None)
+            s.pop("cooldown_until", None)
+    return rc
+
+
+def cmd_status(a):
+    with locked_state() as st:
+        order, seats = list(st["order"]), dict(st["seats"])
+    if not order:
+        print("池子是空的，先 init")
+        return
+    now = time.time()
+    seen = {}
+    for name in order:
+        s = seats.get(name, {})
+        ident = read_identity(name)
+        who = "未登录" if not ident else f"{ident.get('email')} [{ident.get('plan')}]"
+        if s.get("disabled"):
+            state = "禁用（需要重新 login）"
+        elif s.get("cooldown_until", 0) > now:
+            state = f"冷却到 {fmt_ts(s['cooldown_until'])}"
+        else:
+            state = "可用"
+        print(f"{name:10s} {state:24s} {who}")
+        if s.get("last_error") and state != "可用":
+            print(f"{'':10s} └ {s['last_error'][:140]}")
+        if a.check:
+            out = subprocess.run([codex_bin(), "login", "status"], env=seat_env(name),
+                                 capture_output=True, text=True)
+            print(f"{'':10s} └ codex login status: {(out.stdout or out.stderr).strip()[:120]}")
+        if ident and ident.get("email"):
+            seen.setdefault(ident["email"], []).append(name)
+    for email, names in seen.items():
+        if len(names) > 1:
+            print(f"⚠ {', '.join(names)} 登录的是同一个账号 {email}，它们共享同一份额度，等于没加席位")
+
+
+def cmd_reset(a):
+    with locked_state() as st:
+        for name in (a.seats or st["order"]):
+            s = st["seats"].setdefault(name, {})
+            for k in ("cooldown_until", "disabled", "last_error"):
+                s.pop(k, None)
+    print("已清除")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="把多个 Codex 席位缝成一个池子")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="创建席位（顺序就是优先级）")
+    p.add_argument("seats", nargs="+")
+    p.add_argument("--config-from", help="拿这个 config.toml 当所有席位的共用配置")
+    p.set_defaults(fn=cmd_init)
+
+    p = sub.add_parser("login", help="给一个席位登录")
+    p.add_argument("seat")
+    p.add_argument("--device-auth", action="store_true", help="设备码登录，适合多账号/远程机器")
+    p.set_defaults(fn=cmd_login)
+
+    p = sub.add_parser("status", help="查看席位状态")
+    p.add_argument("--check", action="store_true", help="顺便跑 codex login status 校验")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("reset", help="清除冷却/禁用")
+    p.add_argument("seats", nargs="*")
+    p.set_defaults(fn=cmd_reset)
+
+    p = sub.add_parser("run", help="跑任务；-- 后面的参数原样交给 codex exec")
+    p.add_argument("prompt", nargs="?", help="任务内容；写 - 表示从 stdin 读")
+    p.add_argument("--prompt-file")
+    p.add_argument("--wait", action="store_true", help="全部冷却时睡到最早恢复的席位，而不是退出")
+    p.add_argument("--raw", action="store_true", help="把 codex 的 JSONL 事件原样输出到 stdout")
+    p.add_argument("--verbose", action="store_true", help="显示 codex 的 stderr 日志")
+    p.add_argument("--limit-cooldown", type=int, default=3600, help="用量上限且解析不到恢复时间时的冷却秒数")
+    p.add_argument("--rate-cooldown", type=int, default=120, help="429 限流的冷却秒数")
+    p.add_argument("--max-attempts", type=int, default=0, help="最多尝试几次（默认 3×席位数）")
+    p.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT)
+    p.set_defaults(fn=cmd_run)
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    codex_args = []
+    if "--" in argv:  # `--` 之后的全部原样交给 codex exec
+        i = argv.index("--")
+        argv, codex_args = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+    a.codex_args = codex_args
+    try:
+        return a.fn(a) or 0
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
