@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- codex-pool：保证接下来三天每天 06:00:30、12:00:30、17:00:30 都排了一次"从睡眠中唤醒"。
+       合盖时 Mac 会在这几个时间短暂醒来，用户那边的 com.codexpool.prime 就会补跑一次检查。
+       卸载：sudo sh ~/.codex-pool/wake/uninstall.sh -->
+  <key>Label</key><string>com.codexpool.wake</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>now=$(date +%s); sched=$(pmset -g sched)
+for d in 0 1 2; do
+  day=$(date -v+${d}d +%m/%d/%y)
+  for t in 06:00:30 12:00:30 17:00:30; do
+    ts=$(date -j -f '%m/%d/%y %H:%M:%S' "$day $t" +%s) || continue
+    [ "$ts" -gt "$now" ] || continue
+    full=$(date -r "$ts" '+%m/%d/%Y %H:%M:%S')
+    echo "$sched" | grep -q "wake at $full" || pmset schedule wake "$day $t" codex-pool
+  done
+done</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StartCalendarInterval</key>
+  <dict><key>Minute</key><integer>5</integer></dict>
+</dict>
+</plist>

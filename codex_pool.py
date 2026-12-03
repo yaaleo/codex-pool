@@ -432,6 +432,8 @@ def window_started(w, now):
     if not w:
         return None
     reset, mins = w.get("resetsAt"), w.get("windowDurationMins")
+    if reset and reset <= now:
+        return False  # 已经过了重置时间，这个窗口结束了
     if (w.get("usedPercent") or 0) > 0:
         return True
     if not reset or not mins:
@@ -499,6 +501,8 @@ PRIME_BUDGET = 300  # 一次检查最多跑 5 分钟，剩下的留给下次（�
 PRIME_STATE = ROOT / "prime_state.json"  # 每个目标下次什么时候再看：{"seat1": {"next_check": epoch, "note": "..."}}
 CLAUDE = "claude"  # 命令行 Claude 当成一个特殊目标
 RETRY_LATER = 1800  # 查不到 / 发送失败：半小时后再试
+RESET_SLACK = 20  # 重置时间过后多等几秒再去看
+LOOKAHEAD = 240  # 定时唤醒时，几分钟内就到期的窗口等它到期再一起处理（12 点启动的窗口 17 点那次正好差几十秒）
 
 
 def load_prime_state():
@@ -645,10 +649,10 @@ def prime_codex(names, ps, a, start):
             todo.append(n)
         elif usable is False:
             plog(f"{n}: 已撞上限，跳过（5小时 {fmt_window(w)}）")
-            schedule(ps, n, (reset or now + 3600) + 60, "已撞上限")
+            schedule(ps, n, (reset or now + 3600) + RESET_SLACK, "已撞上限")
         elif started and not a.force:
             plog(f"{n}: 窗口已在计时，{fmt_ts(w['resetsAt'])} 重置后再看")
-            schedule(ps, n, w["resetsAt"] + 60, "窗口在计时")
+            schedule(ps, n, w["resetsAt"] + RESET_SLACK, "窗口在计时")
         else:
             plog(f"{n}: 窗口{'已在计时，但 --force' if started else '未开始'} → {'（dry-run，不启动）' if a.dry_run else '启动'}")
             todo.append(n)
@@ -677,7 +681,7 @@ def prime_codex(names, ps, a, start):
             snap = (after.get(n) or {}).get("rateLimits") or {}
             w = snap.get("primary") or {}
             plog(f"{n}: 现在 5小时 {fmt_window(w)}；每周 {fmt_window(snap.get('secondary'))}")
-            schedule(ps, n, (w.get("resetsAt") or time.time() + 5 * 3600) + 60, "刚启动")
+            schedule(ps, n, (w.get("resetsAt") or time.time() + 5 * 3600) + RESET_SLACK, "刚启动")
     return rc
 
 
@@ -693,12 +697,12 @@ def prime_claude(ps, a):
     ok, info, reset = ping_claude(a.claude_model)
     if not ok:
         plog(f"claude: 失败：{info}")
-        schedule(ps, CLAUDE, (reset or now + RETRY_LATER) + 60, f"失败：{info[:80]}")
+        schedule(ps, CLAUDE, (reset or now + RETRY_LATER) + RESET_SLACK, f"失败：{info[:80]}")
         return 1
     if reset:
         fresh = abs(reset - (now + 5 * 3600)) < 300
         plog(f"claude: 已发送：{info}；5小时窗口{'刚启动' if fresh else '本来就在计时'}，{fmt_ts(reset)} 重置")
-        schedule(ps, CLAUDE, reset + 60, "刚启动" if fresh else "窗口在计时")
+        schedule(ps, CLAUDE, reset + RESET_SLACK, "刚启动" if fresh else "窗口在计时")
     else:
         plog(f"claude: 已发送：{info}；但没拿到重置时间，1 小时后再看")
         schedule(ps, CLAUDE, now + 3600, "没拿到重置时间")
@@ -729,6 +733,14 @@ def cmd_prime(a):
         return ps.get(n, {}).get("next_check", 0) <= now
 
     codex_all = [n for n in want if n != CLAUDE and logged_in(n) and n not in disabled]
+    if a.auto:
+        with contextlib.suppress(OSError):
+            (ROOT / "prime_last_run").write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+        soon = [ps[n]["next_check"] for n in codex_all + [CLAUDE]
+                if n in want and n in ps and now < ps[n].get("next_check", 0) <= now + LOOKAHEAD]
+        if soon:
+            time.sleep(min(max(soon) - now, LOOKAHEAD) + 2)
+            now = time.time()
     codex_due = [n for n in codex_all if due(n)]
     claude_due = CLAUDE in want and due(CLAUDE)
     if not a.auto:
