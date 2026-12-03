@@ -4,6 +4,7 @@
   python3 codex_pool.py init seat1 seat2 seat3        建席位目录
   python3 codex_pool.py login seat1 [--device-auth]   给某个席位登录
   python3 codex_pool.py status [--check]              看各席位账号 / 冷却 / 禁用
+  python3 codex_pool.py limits                        向后端查各席位真实用量，并校正冷却
   python3 codex_pool.py run "任务" [-- codex exec 参数]  跑任务，撞限额自动换席位
   python3 codex_pool.py reset [seat...]               清掉冷却 / 禁用标记
 
@@ -20,6 +21,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -43,9 +45,10 @@ DEFAULT_RESUME_PROMPT = (
     "上一轮因为账号用量限制被中断了。请检查当前工作区状态，从中断的地方继续完成原任务，不要重复已完成的步骤。"
 )
 
-# 工作空间级：额度池耗尽，同一工作空间的所有席位都会被挡住
-CREDITS_RE = re.compile(r"out of credits|credits?_depleted|refill", re.I)
-LIMIT_RE = re.compile(r"usage limit|usage_limit|purchase more credits|quota", re.I)
+# 额度是按成员算的（实测同一工作空间的两个成员用量各自独立），所以只冷却撞线的那个席位
+LIMIT_RE = re.compile(
+    r"usage limit|usage_limit|out of credits|credits?_depleted|refill|purchase more credits|quota", re.I
+)
 RATE_RE = re.compile(r"\b429\b|too many requests|rate.?limit", re.I)
 AUTH_RE = re.compile(
     r"\b401\b|unauthorized|refresh.?token|log ?in again|sign in again|not logged in|re-?authenticat|token (has )?expired",
@@ -128,8 +131,6 @@ def earliest_ready(st):
 def classify(msg):
     if not msg:
         return "other"
-    if CREDITS_RE.search(msg):
-        return "credits"
     if LIMIT_RE.search(msg):
         return "limit"
     if RATE_RE.search(msg):
@@ -218,6 +219,124 @@ def copy_rollout(src_home, dst_home, thread_id):
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
     return True
+
+
+# ---------------- 查询额度（codex app-server 的只读方法 account/rateLimits/read） ----------------
+
+def read_rate_limits(name, timeout=40):
+    """返回后端给这个席位的用量快照（dict），失败返回 None。"""
+    try:
+        p = subprocess.Popen([codex_bin(), "app-server"], env=seat_env(name), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    except OSError:
+        return None
+    lines = queue.Queue()
+
+    def reader():
+        for l in p.stdout:
+            lines.put(l)
+        lines.put(None)  # 进程退出了，别傻等到超时
+
+    threading.Thread(target=reader, daemon=True).start()
+    deadline = time.time() + timeout
+
+    def send(obj):
+        p.stdin.write(json.dumps(obj) + "\n")
+        p.stdin.flush()
+
+    def wait(req_id):
+        while True:
+            line = lines.get(timeout=max(1, deadline - time.time()))
+            if line is None:
+                raise EOFError("app-server exited")
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("id") == req_id:
+                return msg
+
+    try:
+        send({"id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "codex-pool", "version": "0.1"}}})
+        wait(1)
+        send({"method": "initialized"})
+        send({"id": 2, "method": "account/rateLimits/read", "params": {"excludeResetCreditDetails": True}})
+        return wait(2).get("result")
+    except Exception:
+        return None
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+
+def limits_verdict(res):
+    """(能不能用: True/False/None, 恢复时间 epoch 或 None)"""
+    if not res:
+        return None, None
+    snap = res.get("rateLimits") or {}
+    credits = snap.get("credits") or {}
+    windows = [w for w in (snap.get("primary"), snap.get("secondary")) if w]
+    full = [w["resetsAt"] for w in windows if (w.get("usedPercent") or 0) >= 100 and w.get("resetsAt")]
+    il = snap.get("individualLimit") or {}
+    if snap.get("spendControlReached") and il.get("resetsAt"):
+        full.append(il["resetsAt"])
+    allowed = res.get("ordinaryUsageAllowed")
+    if allowed is None and windows:
+        allowed = not full
+    if allowed is None:
+        return None, None
+    usable = bool(allowed or credits.get("hasCredits") or credits.get("unlimited"))
+    return usable, (max(full) if full and not usable else None)
+
+
+def fmt_window(w):
+    if not w:
+        return "-"
+    reset = f"，{fmt_ts(w['resetsAt'])} 重置" if w.get("resetsAt") else ""
+    return f"{w.get('usedPercent', '?')}%{reset}"
+
+
+def cmd_limits(a):
+    with locked_state() as st:
+        names = a.seats or list(st["order"])
+    results = {}
+    threads = [threading.Thread(target=lambda n=n: results.__setitem__(n, read_rate_limits(n)))
+               for n in names if logged_in(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    now = time.time()
+    with locked_state() as st:
+        for name in names:
+            if not logged_in(name):
+                print(f"{name:8s} 未登录")
+                continue
+            res = results.get(name)
+            if not res:
+                print(f"{name:8s} 查询失败（网络或登录问题）")
+                continue
+            snap = res.get("rateLimits") or {}
+            usable, reset = limits_verdict(res)
+            verdict = "可用" if usable else f"已撞上限（{snap.get('rateLimitReachedType') or '?'}）"
+            print(f"{name:8s} 5小时 {fmt_window(snap.get('primary')):22s} "
+                  f"每周 {fmt_window(snap.get('secondary')):22s} → {verdict}")
+            if a.no_sync:
+                continue
+            s = st["seats"].setdefault(name, {})
+            if usable is False and reset:
+                s["cooldown_until"] = reset + RESET_MARGIN
+                s["last_error"] = f"rateLimits: {snap.get('rateLimitReachedType')}"
+                print(f"{'':8s} └ 冷却设为到 {fmt_ts(s['cooldown_until'])}")
+            elif usable and s.get("cooldown_until", 0) > now:
+                s.pop("cooldown_until", None)
+                s.pop("last_error", None)
+                print(f"{'':8s} └ 后端显示可用，已解除冷却")
 
 
 # ---------------- 跑一次 codex exec ----------------
@@ -362,22 +481,11 @@ def cmd_run(a):
         msg = res["failed"] or res["last_error"] or res["stderr"] or f"exit {res['rc']}"
         kind = classify(msg)
 
-        if kind == "credits":
-            ws = (read_identity(seat) or {}).get("workspace_full")
-            until = time.time() + a.credits_cooldown
-            with locked_state() as st:
-                hit = [n for n in st["order"]
-                       if n == seat or (ws and (read_identity(n) or {}).get("workspace_full") == ws)]
-                for n in hit:
-                    s = st["seats"].setdefault(n, {})
-                    s["cooldown_until"] = max(until, s.get("cooldown_until", 0))
-                    s["last_error"] = msg[:300]
-            log(f"✗ {seat} 所在工作空间额度用光了，同空间的 {', '.join(hit)} 一起冷却到 {fmt_ts(until)}"
-                f"（管理员充值后可用 reset 提前解除），换下一个席位")
-            continue
-
         if kind in ("limit", "rate"):
             reset = parse_reset(msg)
+            if not reset and kind == "limit":
+                # 报错里没写恢复时间（比如 "out of credits"），去问后端这个席位哪个窗口满了、几点重置
+                _, reset = limits_verdict(read_rate_limits(seat))
             default = a.limit_cooldown if kind == "limit" else a.rate_cooldown
             until = max(reset + RESET_MARGIN, time.time() + MIN_COOLDOWN) if reset else time.time() + default
             with locked_state() as st:
@@ -430,7 +538,6 @@ def read_identity(name):
             "email": claims.get("email"),
             "plan": auth.get("chatgpt_plan_type"),
             "workspace": ws[:8],
-            "workspace_full": ws,
         }
     except Exception:
         return {"email": "?", "plan": d.get("auth_mode")}
@@ -545,6 +652,11 @@ def main(argv=None):
     p.add_argument("--check", action="store_true", help="顺便跑 codex login status 校验")
     p.set_defaults(fn=cmd_status)
 
+    p = sub.add_parser("limits", help="向后端查询每个席位的真实用量，并据此校正冷却")
+    p.add_argument("seats", nargs="*")
+    p.add_argument("--no-sync", action="store_true", help="只看，不改冷却状态")
+    p.set_defaults(fn=cmd_limits)
+
     p = sub.add_parser("reset", help="清除冷却/禁用")
     p.add_argument("seats", nargs="*")
     p.set_defaults(fn=cmd_reset)
@@ -557,8 +669,6 @@ def main(argv=None):
     p.add_argument("--verbose", action="store_true", help="显示 codex 的 stderr 日志")
     p.add_argument("--limit-cooldown", type=int, default=3600, help="用量上限且解析不到恢复时间时的冷却秒数")
     p.add_argument("--rate-cooldown", type=int, default=120, help="429 限流的冷却秒数")
-    p.add_argument("--credits-cooldown", type=int, default=6 * 3600,
-                   help="工作空间额度用光时的冷却秒数（要等管理员充值，充值后可 reset）")
     p.add_argument("--max-attempts", type=int, default=0, help="最多尝试几次（默认 3×席位数）")
     p.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT)
     p.set_defaults(fn=cmd_run)
