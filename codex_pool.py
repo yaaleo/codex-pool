@@ -294,10 +294,21 @@ def limits_verdict(res):
 
 
 def fmt_window(w):
+    """和 Codex App 的用量面板一致，显示剩余百分比。"""
     if not w:
         return "-"
+    used = w.get("usedPercent")
+    left = f"剩 {max(0, 100 - used)}%" if isinstance(used, int) else "剩 ?"
     reset = f"，{fmt_ts(w['resetsAt'])} 重置" if w.get("resetsAt") else ""
-    return f"{w.get('usedPercent', '?')}%{reset}"
+    return f"{left}{reset}"
+
+
+def fmt_credits(c):
+    if not c:
+        return "-"
+    if c.get("unlimited"):
+        return "不限"
+    return str(c.get("balance") or 0) if c.get("hasCredits") else "0"
 
 
 def cmd_limits(a):
@@ -325,7 +336,8 @@ def cmd_limits(a):
             usable, reset = limits_verdict(res)
             verdict = "可用" if usable else f"已撞上限（{snap.get('rateLimitReachedType') or '?'}）"
             print(f"{name:8s} 5小时 {fmt_window(snap.get('primary')):22s} "
-                  f"每周 {fmt_window(snap.get('secondary')):22s} → {verdict}")
+                  f"每周 {fmt_window(snap.get('secondary')):22s} "
+                  f"空间额度 {fmt_credits(snap.get('credits')):4s} → {verdict}")
             if a.no_sync:
                 continue
             s = st["seats"].setdefault(name, {})
