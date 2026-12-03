@@ -1,0 +1,8 @@
+#!/bin/sh
+# claude-cli-wrapper：命令行里的 claude，直接用 Claude App 自带的那份 Claude Code（App 更新后自动用新版本）。
+# 卸载：删掉这个文件即可。
+base="$HOME/Library/Application Support/Claude/claude-code"
+c=$(ls -d "$base"/*/*/claude.app/Contents/MacOS/claude 2>/dev/null | sort -V | tail -n 1)
+[ -n "$c" ] || { echo "找不到 Claude App 自带的 claude：先打开一次 Claude App 的 Code 页面" >&2; exit 127; }
+export DISABLE_AUTOUPDATER=1  # 版本由 Claude App 负责更新
+exec "$c" "$@"

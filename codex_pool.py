@@ -6,7 +6,9 @@
   python3 codex_pool.py status [--check]              看各席位账号 / 冷却 / 禁用
   python3 codex_pool.py limits                        向后端查各席位真实用量，并校正冷却
   python3 codex_pool.py run "任务" [-- codex exec 参数]  跑任务，撞限额自动换席位
-  python3 codex_pool.py prime [seat...] [--dry-run]   5 小时窗口没开始计时的席位，发个极小任务让它开始倒计时
+  python3 codex_pool.py prime [seat...|claude] [--dry-run]
+                                                     5 小时窗口没开始计时的，发个极小任务让它开始倒计时
+                                                     （Codex 先免费查再发；Claude 查不了，按上次拿到的重置时间来）
   python3 codex_pool.py reset [seat...]               清掉冷却 / 禁用标记
   python3 codex_pool.py shim <codex 参数>             冒充 codex：exec / review 走池子，其余透传
                                                      （~/.local/bin/codex 就是调这个；CODEX_POOL_BYPASS=1 可绕过）
@@ -493,44 +495,166 @@ def prime_seat(name, effort, model=None, tries=2, gap=20):
     return False, why[:300]
 
 
-PRIME_BUDGET = 300  # 一次检查最多跑 5 分钟，剩下的留给下个整点（合盖唤醒时别一直醒着）
+PRIME_BUDGET = 300  # 一次检查最多跑 5 分钟，剩下的留给下次（合盖唤醒时别一直醒着）
+PRIME_STATE = ROOT / "prime_state.json"  # 每个目标下次什么时候再看：{"seat1": {"next_check": epoch, "note": "..."}}
+CLAUDE = "claude"  # 命令行 Claude 当成一个特殊目标
+RETRY_LATER = 1800  # 查不到 / 发送失败：半小时后再试
 
 
-def cmd_prime(a):
-    start = time.time()
-    with locked_state() as st:
-        names = a.seats or list(st["order"])
-        disabled = {n for n in names if st["seats"].get(n, {}).get("disabled")}
-    names = [n for n in names if logged_in(n) and n not in disabled]
-    if not names:
-        plog("prime：没有已登录且可用的席位")
-        return 1
-    results = query_with_retry(names)
-    if not any(results.get(n) for n in names):
-        plog("所有席位都查不到额度（多半没联网，比如刚从睡眠醒来），这次跳过，下次再试")
-        return 1
+def load_prime_state():
+    try:
+        return json.loads(PRIME_STATE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_prime_state(ps):
+    tmp = PRIME_STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(ps, indent=2, ensure_ascii=False))
+    os.replace(tmp, PRIME_STATE)
+
+
+def schedule(ps, name, ts, note):
+    ps[name] = {"next_check": int(ts), "note": note}
+
+
+def in_quiet_hours(spec, now_dt):
+    """spec 形如 "22-6"：22:00 到次日 6:00 之间不跑。"""
+    if not spec or spec == "none":
+        return False
+    a, b = (int(x) for x in spec.split("-"))
+    h = now_dt.hour
+    return (h >= a or h < b) if a > b else (a <= h < b)
+
+
+# ---- 命令行 Claude ----
+
+def claude_bin():
+    b = os.environ.get("CLAUDE_BIN")
+    if b:
+        return b
+    for c in (shutil.which("claude"), str(Path.home() / ".local/bin/claude")):
+        if c and os.access(c, os.X_OK):
+            return c
+    base = Path.home() / "Library/Application Support/Claude/claude-code"  # Claude App 自带的那份
+    found = sorted(base.glob("*/*/claude.app/Contents/MacOS/claude"),
+                   key=lambda p: [int(x) if x.isdigit() else 0 for x in p.relative_to(base).parts[0].split(".")])
+    return str(found[-1]) if found else None
+
+
+def claude_env():
+    env = os.environ.copy()
+    # 只用命令行自己的订阅登录：别让 API key 计费，也别被外层 Claude 会话的环境带偏
+    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE",
+              "CLAUDE_CODE_ENTRYPOINT"):
+        env.pop(k, None)
+    env["DISABLE_AUTOUPDATER"] = "1"
+    return env
+
+
+def claude_logged_in():
+    b = claude_bin()
+    if not b:
+        return False
+    try:
+        p = subprocess.run([b, "auth", "status"], env=claude_env(), stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=30)
+        return bool(json.loads(p.stdout).get("loggedIn"))
+    except Exception:
+        return False
+
+
+def _epoch(v):
+    if isinstance(v, str):
+        with contextlib.suppress(ValueError):
+            return dt.datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+        return None
+    if isinstance(v, (int, float)):
+        return v / 1000 if v > 1e12 else v
+    return None
+
+
+def ping_claude(model):
+    """发一句极短的话（换掉默认系统提示、不带工具）。返回 (成功?, 说明, 5小时窗口重置时间 or None)。"""
+    workdir = ROOT / "prime-workdir"
+    workdir.mkdir(parents=True, exist_ok=True)
+    cmd = [claude_bin(), "-p", "--output-format", "stream-json", "--verbose", "--model", model,
+           "--system-prompt", "Reply with exactly: OK", "--tools", "", "--no-session-persistence",
+           "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "OK?"]
+    try:
+        p = subprocess.run(cmd, env=claude_env(), cwd=workdir, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=120)
+        out, err, rc = p.stdout, p.stderr, p.returncode
+    except subprocess.TimeoutExpired:
+        return False, "超时", None
+    reset, result, infos, windows = None, None, [], {}
+    for line in out.splitlines():
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") == "rate_limit_event":
+            info = ev.get("rate_limit_info") or {}
+            infos.append(info)
+            wins = dict(info.get("unifiedWindows") or {})  # 各窗口都在这里；外层只是"最紧的那个"
+            if info.get("rateLimitType") and info["rateLimitType"] not in wins:
+                wins[info["rateLimitType"]] = info
+            for k, wv in wins.items():
+                windows[k] = wv
+            r = _epoch((wins.get("five_hour") or {}).get("resetsAt"))
+            reset = r or reset
+        elif ev.get("type") == "result":
+            result = ev
+    if result and not result.get("is_error") and rc == 0:
+        u = result.get("usage") or {}
+        cost = result.get("total_cost_usd")
+        info = (f"tokens 输入 {u.get('input_tokens', '?')}（读缓存 {u.get('cache_read_input_tokens', 0)}，"
+                f"写缓存 {u.get('cache_creation_input_tokens', 0)}） 输出 {u.get('output_tokens', '?')}"
+                + (f"，按 API 价约 ${cost:.5f}" if isinstance(cost, (int, float)) else ""))
+        for k, label in (("five_hour", "5小时"), ("seven_day", "每周")):
+            wv = windows.get(k) or {}
+            util, r = wv.get("utilization"), _epoch(wv.get("resetsAt"))
+            if isinstance(util, (int, float)):
+                info += f"；{label} 剩 {max(0, round(100 - util * 100))}%" + (f"，{fmt_ts(r)} 重置" if r else "")
+        if not reset and infos:
+            info += f"；限额事件 {json.dumps(infos, ensure_ascii=False)[:300]}"
+        return True, info, reset
+    why = (result or {}).get("result") or (err.strip().splitlines() or [f"claude 退出码 {rc}"])[-1]
+    return False, str(why)[:300], reset
+
+
+# ---- 主流程 ----
+
+def prime_codex(names, ps, a, start):
     now = time.time()
+    results = query_with_retry(names, tries=2 if a.auto else 3, gap=15)
+    if not any(results.get(n) for n in names):
+        plog("Codex 席位都查不到额度（多半没联网，比如刚从睡眠醒来），半小时后再试")
+        for n in names:
+            schedule(ps, n, now + RETRY_LATER, "查不到额度")
+        return 1
     todo = []
     for n in names:
         res = results.get(n)
         snap = (res or {}).get("rateLimits") or {}
         w = snap.get("primary")
-        usable, _ = limits_verdict(res)
+        usable, reset = limits_verdict(res)
         started = window_started(w, now)
         if not res:
             plog(f"{n}: 查不到额度（其他席位能查到，说明网络是通的），照样尝试启动")
             todo.append(n)
         elif usable is False:
             plog(f"{n}: 已撞上限，跳过（5小时 {fmt_window(w)}）")
+            schedule(ps, n, (reset or now + 3600) + 60, "已撞上限")
         elif started and not a.force:
-            plog(f"{n}: 窗口已在计时，跳过（5小时 {fmt_window(w)}）")
+            plog(f"{n}: 窗口已在计时，{fmt_ts(w['resetsAt'])} 重置后再看")
+            schedule(ps, n, w["resetsAt"] + 60, "窗口在计时")
         else:
             plog(f"{n}: 窗口{'已在计时，但 --force' if started else '未开始'} → {'（dry-run，不启动）' if a.dry_run else '启动'}")
             todo.append(n)
     if a.dry_run or not todo:
         return 0
-
-    rc = 0
+    rc, sent = 0, []
     for n in todo:
         if time.time() - start > PRIME_BUDGET:
             plog(f"{n}: 这次已经跑了 {PRIME_BUDGET // 60} 分钟，留给下次")
@@ -538,16 +662,88 @@ def cmd_prime(a):
             continue
         ok, info = prime_seat(n, a.effort, a.model)
         plog(f"{n}: {'已发送' if ok else '失败'}：{info}")
-        if not ok:
-            rc = 1
-            if classify(info) == "auth":
-                with locked_state() as st:
-                    st["seats"].setdefault(n, {})["disabled"] = True
-    time.sleep(5)  # 给后端一点时间记账
-    after = query_with_retry(todo, tries=2, gap=10)
-    for n in todo:
-        snap = (after.get(n) or {}).get("rateLimits") or {}
-        plog(f"{n}: 现在 5小时 {fmt_window(snap.get('primary'))}；每周 {fmt_window(snap.get('secondary'))}")
+        if ok:
+            sent.append(n)
+            continue
+        rc = 1
+        schedule(ps, n, time.time() + RETRY_LATER, f"发送失败：{info[:80]}")
+        if classify(info) == "auth":
+            with locked_state() as st:
+                st["seats"].setdefault(n, {})["disabled"] = True
+    if sent:
+        time.sleep(5)  # 给后端一点时间记账
+        after = query_with_retry(sent, tries=2, gap=10)
+        for n in sent:
+            snap = (after.get(n) or {}).get("rateLimits") or {}
+            w = snap.get("primary") or {}
+            plog(f"{n}: 现在 5小时 {fmt_window(w)}；每周 {fmt_window(snap.get('secondary'))}")
+            schedule(ps, n, (w.get("resetsAt") or time.time() + 5 * 3600) + 60, "刚启动")
+    return rc
+
+
+def prime_claude(ps, a):
+    now = time.time()
+    if not claude_bin() or not claude_logged_in():
+        plog("claude: 命令行 Claude 没登录（运行 `claude auth login`），6 小时后再看")
+        schedule(ps, CLAUDE, now + 6 * 3600, "未登录")
+        return 0
+    if a.dry_run:
+        plog("claude: 到时间了 → （dry-run，不发）")
+        return 0
+    ok, info, reset = ping_claude(a.claude_model)
+    if not ok:
+        plog(f"claude: 失败：{info}")
+        schedule(ps, CLAUDE, (reset or now + RETRY_LATER) + 60, f"失败：{info[:80]}")
+        return 1
+    if reset:
+        fresh = abs(reset - (now + 5 * 3600)) < 300
+        plog(f"claude: 已发送：{info}；5小时窗口{'刚启动' if fresh else '本来就在计时'}，{fmt_ts(reset)} 重置")
+        schedule(ps, CLAUDE, reset + 60, "刚启动" if fresh else "窗口在计时")
+    else:
+        plog(f"claude: 已发送：{info}；但没拿到重置时间，1 小时后再看")
+        schedule(ps, CLAUDE, now + 3600, "没拿到重置时间")
+    return 0
+
+
+def cmd_prime(a):
+    start = time.time()
+    ROOT.mkdir(parents=True, exist_ok=True)
+    lockf = open(ROOT / "prime.lock", "a+")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("另一个 prime 正在运行，这次跳过")
+        return 0
+    if a.auto and in_quiet_hours(a.quiet_hours, dt.datetime.now()):
+        return 0
+    with locked_state() as st:
+        order = list(st["order"])
+        disabled = {n for n, s in st["seats"].items() if s.get("disabled")}
+    want = a.seats or (order + ([] if a.no_claude else [CLAUDE]))
+    ps = load_prime_state()
+    now = time.time()
+
+    def due(n):  # Codex 查询不花 token，手动运行时总是现查；Claude 没法白查，只按记下的重置时间来
+        if a.force or (n != CLAUDE and not a.auto):
+            return True
+        return ps.get(n, {}).get("next_check", 0) <= now
+
+    codex_all = [n for n in want if n != CLAUDE and logged_in(n) and n not in disabled]
+    codex_due = [n for n in codex_all if due(n)]
+    claude_due = CLAUDE in want and due(CLAUDE)
+    if not a.auto:
+        for n in [n for n in codex_all if n not in codex_due] + ([CLAUDE] if CLAUDE in want and not claude_due else []):
+            e = ps.get(n, {})
+            plog(f"{n}: {e.get('note', '')}，{fmt_ts(e['next_check'])} 再看")
+    if not codex_due and not claude_due:
+        return 0
+    rc = 0
+    if codex_due:
+        rc |= prime_codex(codex_due, ps, a, start)
+    if claude_due:
+        rc |= prime_claude(ps, a)
+    if not a.dry_run:
+        save_prime_state(ps)
     return rc
 
 
@@ -1016,7 +1212,12 @@ def main(argv=None):
     p.add_argument("--force", action="store_true", help="窗口已在计时也照样发（用来测一次花多少）")
     p.add_argument("--dry-run", action="store_true", help="只判断，不发任务")
     p.add_argument("--effort", default="low", help="推理强度（默认 low）")
-    p.add_argument("--model", help="指定模型（默认用配置里的）")
+    p.add_argument("--model", help="Codex 用的模型（默认用配置里的）")
+    p.add_argument("--auto", action="store_true",
+                   help="定时任务用：夜间静默时段不跑，已知还在计时的目标不联网直接跳过")
+    p.add_argument("--quiet-hours", default="22-6", help="--auto 时的静默时段（默认 22-6，写 none 关掉）")
+    p.add_argument("--no-claude", action="store_true", help="不管命令行 Claude")
+    p.add_argument("--claude-model", default="haiku", help="ping Claude 用的模型（默认 haiku）")
     p.set_defaults(fn=cmd_prime)
 
     p = sub.add_parser("reset", help="清除冷却/禁用")
