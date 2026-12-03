@@ -100,21 +100,24 @@ def locked_state():
         os.replace(tmp, STATE_FILE)
 
 
+def logged_in(name):
+    return (seat_home(name) / "auth.json").exists()
+
+
+def usable(st, name):
+    return logged_in(name) and not st["seats"].get(name, {}).get("disabled")
+
+
 def pick_seat(st, now):
     for name in st["order"]:
-        s = st["seats"].get(name, {})
-        if s.get("disabled") or s.get("cooldown_until", 0) > now:
+        if not usable(st, name) or st["seats"].get(name, {}).get("cooldown_until", 0) > now:
             continue
         return name
     return None
 
 
 def earliest_ready(st):
-    ts = [
-        st["seats"].get(n, {}).get("cooldown_until", 0)
-        for n in st["order"]
-        if not st["seats"].get(n, {}).get("disabled")
-    ]
+    ts = [st["seats"].get(n, {}).get("cooldown_until", 0) for n in st["order"] if usable(st, n)]
     return min(ts) if ts else None
 
 
@@ -309,7 +312,7 @@ def cmd_run(a):
 
         if seat is None:
             if ready is None:
-                log("所有席位都被禁用了（多半是登录失效），先 status 看看再 login")
+                log("没有能用的席位（都没登录或登录失效被禁用），先 status 看看再 login")
                 return 1
             if not a.wait:
                 log(f"所有席位都在冷却，最早 {fmt_ts(ready)} 恢复。加 --wait 可以自动等")
@@ -472,8 +475,10 @@ def cmd_status(a):
     for name in order:
         s = seats.get(name, {})
         ident = read_identity(name)
-        who = "未登录" if not ident else f"{ident.get('email')} [{ident.get('plan')}]"
-        if s.get("disabled"):
+        who = "" if not ident else f"{ident.get('email')} [{ident.get('plan')}]"
+        if not ident:
+            state = "未登录（不会被调度）"
+        elif s.get("disabled"):
             state = "禁用（需要重新 login）"
         elif s.get("cooldown_until", 0) > now:
             state = f"冷却到 {fmt_ts(s['cooldown_until'])}"
