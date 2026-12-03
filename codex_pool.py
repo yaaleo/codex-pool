@@ -434,10 +434,10 @@ def window_started(w, now):
         return True
     if not reset or not mins:
         return None
-    return (now + mins * 60) - reset > 120
+    return (now + mins * 60) - reset > 30  # 没开始的窗口实测误差不到 1 秒
 
 
-def query_with_retry(names, tries=4, gap=30):
+def query_with_retry(names, tries=3, gap=20):
     """并行查额度；刚从睡眠唤醒时网络可能还没好，全部失败就等一会儿再试。"""
     results = {}
     for i in range(tries):
@@ -453,7 +453,7 @@ def query_with_retry(names, tries=4, gap=30):
     return results
 
 
-def prime_seat(name, effort, model=None, tries=3, gap=30):
+def prime_seat(name, effort, model=None, tries=2, gap=20):
     """在这个席位上跑一次极小的 codex exec。返回 (成功?, 说明)。"""
     workdir = ROOT / "prime-workdir"  # 空目录：没有 AGENTS.md、没有代码，上下文最小
     workdir.mkdir(parents=True, exist_ok=True)
@@ -466,7 +466,7 @@ def prime_seat(name, effort, model=None, tries=3, gap=30):
     for i in range(tries):
         try:
             p = subprocess.run(cmd, env=seat_env(name), stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True, timeout=300)
+                               text=True, timeout=120)
             out, rc = p.stdout, p.returncode
         except subprocess.TimeoutExpired:
             out, rc = "", -1
@@ -493,7 +493,11 @@ def prime_seat(name, effort, model=None, tries=3, gap=30):
     return False, why[:300]
 
 
+PRIME_BUDGET = 300  # 一次检查最多跑 5 分钟，剩下的留给下个整点（合盖唤醒时别一直醒着）
+
+
 def cmd_prime(a):
+    start = time.time()
     with locked_state() as st:
         names = a.seats or list(st["order"])
         disabled = {n for n in names if st["seats"].get(n, {}).get("disabled")}
@@ -502,6 +506,9 @@ def cmd_prime(a):
         plog("prime：没有已登录且可用的席位")
         return 1
     results = query_with_retry(names)
+    if not any(results.get(n) for n in names):
+        plog("所有席位都查不到额度（多半没联网，比如刚从睡眠醒来），这次跳过，下次再试")
+        return 1
     now = time.time()
     todo = []
     for n in names:
@@ -511,7 +518,7 @@ def cmd_prime(a):
         usable, _ = limits_verdict(res)
         started = window_started(w, now)
         if not res:
-            plog(f"{n}: 查不到额度（网络？），照样尝试启动")
+            plog(f"{n}: 查不到额度（其他席位能查到，说明网络是通的），照样尝试启动")
             todo.append(n)
         elif usable is False:
             plog(f"{n}: 已撞上限，跳过（5小时 {fmt_window(w)}）")
@@ -525,6 +532,10 @@ def cmd_prime(a):
 
     rc = 0
     for n in todo:
+        if time.time() - start > PRIME_BUDGET:
+            plog(f"{n}: 这次已经跑了 {PRIME_BUDGET // 60} 分钟，留给下次")
+            rc = 1
+            continue
         ok, info = prime_seat(n, a.effort, a.model)
         plog(f"{n}: {'已发送' if ok else '失败'}：{info}")
         if not ok:
