@@ -43,7 +43,9 @@ DEFAULT_RESUME_PROMPT = (
     "上一轮因为账号用量限制被中断了。请检查当前工作区状态，从中断的地方继续完成原任务，不要重复已完成的步骤。"
 )
 
-LIMIT_RE = re.compile(r"usage limit|usage_limit|credits?_depleted|purchase more credits|quota", re.I)
+# 工作空间级：额度池耗尽，同一工作空间的所有席位都会被挡住
+CREDITS_RE = re.compile(r"out of credits|credits?_depleted|refill", re.I)
+LIMIT_RE = re.compile(r"usage limit|usage_limit|purchase more credits|quota", re.I)
 RATE_RE = re.compile(r"\b429\b|too many requests|rate.?limit", re.I)
 AUTH_RE = re.compile(
     r"\b401\b|unauthorized|refresh.?token|log ?in again|sign in again|not logged in|re-?authenticat|token (has )?expired",
@@ -126,6 +128,8 @@ def earliest_ready(st):
 def classify(msg):
     if not msg:
         return "other"
+    if CREDITS_RE.search(msg):
+        return "credits"
     if LIMIT_RE.search(msg):
         return "limit"
     if RATE_RE.search(msg):
@@ -358,6 +362,20 @@ def cmd_run(a):
         msg = res["failed"] or res["last_error"] or res["stderr"] or f"exit {res['rc']}"
         kind = classify(msg)
 
+        if kind == "credits":
+            ws = (read_identity(seat) or {}).get("workspace_full")
+            until = time.time() + a.credits_cooldown
+            with locked_state() as st:
+                hit = [n for n in st["order"]
+                       if n == seat or (ws and (read_identity(n) or {}).get("workspace_full") == ws)]
+                for n in hit:
+                    s = st["seats"].setdefault(n, {})
+                    s["cooldown_until"] = max(until, s.get("cooldown_until", 0))
+                    s["last_error"] = msg[:300]
+            log(f"✗ {seat} 所在工作空间额度用光了，同空间的 {', '.join(hit)} 一起冷却到 {fmt_ts(until)}"
+                f"（管理员充值后可用 reset 提前解除），换下一个席位")
+            continue
+
         if kind in ("limit", "rate"):
             reset = parse_reset(msg)
             default = a.limit_cooldown if kind == "limit" else a.rate_cooldown
@@ -407,10 +425,12 @@ def read_identity(name):
         payload += "=" * (-len(payload) % 4)
         claims = json.loads(base64.urlsafe_b64decode(payload))
         auth = claims.get("https://api.openai.com/auth") or {}
+        ws = auth.get("chatgpt_account_id") or (d.get("tokens") or {}).get("account_id") or ""
         return {
             "email": claims.get("email"),
             "plan": auth.get("chatgpt_plan_type"),
-            "workspace": (auth.get("chatgpt_account_id") or "")[:8],
+            "workspace": ws[:8],
+            "workspace_full": ws,
         }
     except Exception:
         return {"email": "?", "plan": d.get("auth_mode")}
@@ -475,7 +495,7 @@ def cmd_status(a):
     for name in order:
         s = seats.get(name, {})
         ident = read_identity(name)
-        who = "" if not ident else f"{ident.get('email')} [{ident.get('plan')}]"
+        who = "" if not ident else f"{ident.get('email')} [{ident.get('plan')} · 空间 {ident.get('workspace') or '?'}]"
         if not ident:
             state = "未登录（不会被调度）"
         elif s.get("disabled"):
@@ -537,6 +557,8 @@ def main(argv=None):
     p.add_argument("--verbose", action="store_true", help="显示 codex 的 stderr 日志")
     p.add_argument("--limit-cooldown", type=int, default=3600, help="用量上限且解析不到恢复时间时的冷却秒数")
     p.add_argument("--rate-cooldown", type=int, default=120, help="429 限流的冷却秒数")
+    p.add_argument("--credits-cooldown", type=int, default=6 * 3600,
+                   help="工作空间额度用光时的冷却秒数（要等管理员充值，充值后可 reset）")
     p.add_argument("--max-attempts", type=int, default=0, help="最多尝试几次（默认 3×席位数）")
     p.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT)
     p.set_defaults(fn=cmd_run)
