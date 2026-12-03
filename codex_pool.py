@@ -10,10 +10,14 @@
                                                      5 小时窗口没开始计时的，发个极小任务让它开始倒计时
                                                      （Codex 先免费查再发；Claude 查不了，按上次拿到的重置时间来）
   python3 codex_pool.py reset [seat...]               清掉冷却 / 禁用标记
+  python3 codex_pool.py strategy [balance|order]      选席位的规则（默认 balance）
   python3 codex_pool.py shim <codex 参数>             冒充 codex：exec / review 走池子，其余透传
                                                      （~/.local/bin/codex 就是调这个；CODEX_POOL_BYPASS=1 可绕过）
 
-调度规则：按 init 的顺序取第一个可用席位（默认一直用 seat1）；
+调度规则（balance，默认）：在没冷却的席位里，先用「每周剩余额度 ÷ 离每周重置还有几小时」最大的——
+用不完就会作废的额度先用，几个席位一起往下走，不会出现一个先被用空、只能在剩下的里面轮；
+5 小时窗口快见底的往后放；resume 优先回到会话原来的席位（缓存还在）。额度每 10 分钟最多查一次（免费）。
+（order：按 init 的顺序，永远先用第一个。）
 撞到用量上限 / 429 → 该席位进冷却，任务在下一个席位上 resume 接着跑；
 401 / 登录失效 → 该席位标记禁用，等你重新 login。
 
@@ -138,12 +142,99 @@ def usable(st, name):
     return logged_in(name) and not st["seats"].get(name, {}).get("disabled")
 
 
-def pick_seat(st, now):
-    for name in st["order"]:
-        if not usable(st, name) or st["seats"].get(name, {}).get("cooldown_until", 0) > now:
-            continue
-        return name
-    return None
+LIMITS_TTL = 600   # 额度快照多久刷新一次（查询免费，约 1-2 秒）
+STICKY = 0.85      # 上一个任务用的席位，分数不比最好的差 15% 以上就接着用（少来回切换，缓存更热）
+LOW_5H = 15        # 5 小时窗口剩不到这么多 %，往后放（快撞线了，免得跑一半被迫换席位）
+LOW_WEEK = 5       # 每周剩不到这么多 %，resume 也不回原席位
+
+
+def seat_limits(st, name, now):
+    """缓存里的额度快照；过了重置时间的窗口当作满的。返回 (5小时剩%, 每周剩%, 每周重置时间)。"""
+    lim = st["seats"].get(name, {}).get("limits") or {}
+    h_left, w_left, w_reset = lim.get("h_left"), lim.get("w_left"), lim.get("w_reset")
+    if lim.get("h_reset") and lim["h_reset"] <= now:
+        h_left = 100
+    if w_reset and w_reset <= now:
+        w_left, w_reset = 100, w_reset + 7 * 86400
+    return h_left, w_left, w_reset
+
+
+def seat_score(st, name, now):
+    """越大越该先用：每周剩余 % ÷ 离每周重置的小时数（用不完就作废的先用）。不知道额度的当作满的。"""
+    h_left, w_left, w_reset = seat_limits(st, name, now)
+    if w_left is None:
+        w_left, w_reset = 100, now + 7 * 86400
+    hours = max(1.0, ((w_reset or now + 7 * 86400) - now) / 3600)
+    score = w_left / hours
+    if h_left is not None and h_left < LOW_5H:
+        score *= 0.2
+    return score
+
+
+def seat_low(st, name, now):
+    h_left, w_left, _ = seat_limits(st, name, now)
+    return (h_left is not None and h_left < LOW_5H) or (w_left is not None and w_left < LOW_WEEK)
+
+
+def pick_seat(st, now, preferred=None):
+    ready = [n for n in st["order"] if usable(st, n) and st["seats"].get(n, {}).get("cooldown_until", 0) <= now]
+    if not ready:
+        return None
+    if preferred in ready and not seat_low(st, preferred, now):
+        return preferred  # resume：回到会话原来的席位
+    if st.get("strategy", "balance") == "order":
+        return ready[0]
+    scores = {n: seat_score(st, n, now) for n in ready}
+    best = max(ready, key=lambda n: scores[n])  # 分数一样时按 init 顺序
+    last = st.get("last_seat")
+    if last in ready and last != best and scores[last] >= STICKY * scores[best]:
+        return last
+    return best
+
+
+def limits_summary(res):
+    snap = (res or {}).get("rateLimits") or {}
+    wins = [w for w in (snap.get("primary"), snap.get("secondary")) if w]
+    short = next((w for w in wins if (w.get("windowDurationMins") or 0) <= 360), {})
+    week = next((w for w in wins if (w.get("windowDurationMins") or 0) > 360), {})
+
+    def left(w):
+        u = w.get("usedPercent")
+        return None if u is None else max(0, 100 - u)
+
+    return {"at": int(time.time()), "h_left": left(short), "h_reset": short.get("resetsAt"),
+            "w_left": left(week), "w_reset": week.get("resetsAt")}
+
+
+def remember_limits(results):
+    """把查到的额度记进状态文件，选席位时用。查询失败的也记下尝试时间，免得每次都卡在查询上。"""
+    now = time.time()
+    with locked_state() as st:
+        for name, res in results.items():
+            s = st["seats"].setdefault(name, {})
+            s["limits_tried"] = int(now)
+            if res:
+                s["limits"] = limits_summary(res)
+
+
+def refresh_limits_if_stale():
+    with locked_state() as st:
+        if st.get("strategy", "balance") != "balance":
+            return
+        now = time.time()
+        stale = [n for n in st["order"] if usable(st, n) and now - max(
+            (st["seats"].get(n, {}).get("limits") or {}).get("at", 0),
+            st["seats"].get(n, {}).get("limits_tried", 0)) > LIMITS_TTL]
+    if not stale:
+        return
+    results = {}
+    threads = [threading.Thread(target=lambda n=n: results.__setitem__(n, read_rate_limits(n, timeout=8)))
+               for n in stale]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    remember_limits(results)
 
 
 def earliest_ready(st):
@@ -385,6 +476,7 @@ def cmd_limits(a):
         t.start()
     for t in threads:
         t.join()
+    remember_limits(results)
 
     now = time.time()
     with locked_state() as st:
@@ -397,22 +489,31 @@ def cmd_limits(a):
                 print(f"{name:8s} 查询失败（网络或登录问题）")
                 continue
             snap = res.get("rateLimits") or {}
-            usable, reset = limits_verdict(res)
-            verdict = "可用" if usable else f"已撞上限（{snap.get('rateLimitReachedType') or '?'}）"
+            can_use, reset = limits_verdict(res)
+            verdict = "可用" if can_use else f"已撞上限（{snap.get('rateLimitReachedType') or '?'}）"
             print(f"{name:8s} 5小时 {fmt_window(snap.get('primary')):22s} "
                   f"每周 {fmt_window(snap.get('secondary')):22s} "
                   f"空间额度 {fmt_credits(snap.get('credits')):4s} → {verdict}")
             if a.no_sync:
                 continue
             s = st["seats"].setdefault(name, {})
-            if usable is False and reset:
+            if can_use is False and reset:
                 s["cooldown_until"] = reset + RESET_MARGIN
                 s["last_error"] = f"rateLimits: {snap.get('rateLimitReachedType')}"
                 print(f"{'':8s} └ 冷却设为到 {fmt_ts(s['cooldown_until'])}")
-            elif usable and s.get("cooldown_until", 0) > now:
+            elif can_use and s.get("cooldown_until", 0) > now:
                 s.pop("cooldown_until", None)
                 s.pop("last_error", None)
                 print(f"{'':8s} └ 后端显示可用，已解除冷却")
+    with locked_state() as st:
+        now = time.time()
+        strat = st.get("strategy", "balance")
+        ready = [n for n in st["order"] if usable(st, n) and st["seats"].get(n, {}).get("cooldown_until", 0) <= now]
+        if strat == "balance" and ready:
+            print("优先级（每周剩余% ÷ 离每周重置的小时数，越大越先用）：" +
+                  "  ".join(f"{n} {seat_score(st, n, now):.2f}" for n in sorted(ready, key=lambda n: -seat_score(st, n, now))))
+        nxt = pick_seat(st, now)
+        print(f"新任务会先用：{nxt or '（没有可用席位）'}" + ("" if strat == "balance" else "（order 规则：按顺序）"))
 
 
 # ---------------- prime：给还没开始计时的 5 小时窗口发一个极小任务，让它开始倒计时 ----------------
@@ -633,6 +734,7 @@ def ping_claude(model):
 def prime_codex(names, ps, a, start):
     now = time.time()
     results = query_with_retry(names, tries=2 if a.auto else 3, gap=15)
+    remember_limits(results)
     if not any(results.get(n) for n in names):
         plog("Codex 席位都查不到额度（多半没联网，比如刚从睡眠醒来），半小时后再试")
         for n in names:
@@ -676,6 +778,7 @@ def prime_codex(names, ps, a, start):
     if sent:
         time.sleep(3)  # 给后端一点时间记账
         after = query_with_retry(sent, tries=2, gap=10)
+        remember_limits(after)
         for n in sent:
             snap = (after.get(n) or {}).get("rateLimits") or {}
             w = snap.get("primary") or {}
@@ -880,6 +983,25 @@ def opt_value(opts, *names):
     return None
 
 
+def sub_thread_id(sub, opts):
+    """resume / fork 指向的会话 id（--last 换成全池最新的那个）。"""
+    args = list(sub[1:])
+    if "--last" in args:
+        cwd = None if "--all" in args else (opt_value(opts, "-C", "--cd") or os.getcwd())
+        return newest_thread(cwd)
+    return next((x for x in args if re.fullmatch(r"[0-9a-fA-F-]{32,36}", x)), None)
+
+
+def owner_seat(thread_id):
+    """会话文件最新版在哪个席位。"""
+    best = None
+    for n in all_seat_names():
+        f = find_rollout(seat_home(n), thread_id)
+        if f and (best is None or f.stat().st_mtime > best[1]):
+            best = (n, f.stat().st_mtime)
+    return best[0] if best else None
+
+
 def prepare_sub(sub, home, opts):
     """resume / fork 要的会话文件可能在别的席位里：先搬过来；--last 换成全池最新的那个会话。"""
     if sub[0] not in ("resume", "fork"):
@@ -905,6 +1027,11 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
     thread_home = None    # 最新版会话文件所在的席位目录
     restarted = False
     attempts = 0
+    preferred = None
+    if sub and sub[0] in ("resume", "fork"):
+        tid = sub_thread_id(sub, opts)
+        preferred = owner_seat(tid) if tid else None
+    refresh_limits_if_stale()
 
     while True:
         with locked_state() as st:
@@ -912,10 +1039,11 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
                 sys.exit("池子是空的，先 init 再 login")
             limit = max_attempts or 3 * len(st["order"])
             now = time.time()
-            seat = pick_seat(st, now)
+            seat = pick_seat(st, now, preferred)
             ready = earliest_ready(st)
             if seat:
                 st["seats"].setdefault(seat, {})["last_used"] = now
+                st["last_seat"] = seat
 
         if seat is None:
             if ready is None:
@@ -974,7 +1102,9 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
             reset = parse_reset(msg)
             if not reset and kind == "limit":
                 # 报错里没写恢复时间（比如 "out of credits"），去问后端这个席位哪个窗口满了、几点重置
-                _, reset = limits_verdict(read_rate_limits(seat))
+                res_l = read_rate_limits(seat)
+                remember_limits({seat: res_l})
+                _, reset = limits_verdict(res_l)
             default = limit_cooldown if kind == "limit" else rate_cooldown
             until = max(reset + RESET_MARGIN, time.time() + MIN_COOLDOWN) if reset else time.time() + default
             with locked_state() as st:
@@ -1234,6 +1364,15 @@ def cmd_reset(a):
     print("已清除")
 
 
+def cmd_strategy(a):
+    with locked_state() as st:
+        if a.mode:
+            st["strategy"] = a.mode
+        cur = st.get("strategy", "balance")
+    print({"balance": "balance：按额度平衡（每周剩余 ÷ 离重置时间，越大越先用）",
+           "order": "order：按 init 的顺序，永远先用第一个可用的"}[cur])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="把多个 Codex 席位缝成一个池子")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1269,6 +1408,10 @@ def main(argv=None):
     p.add_argument("--no-claude", action="store_true", help="不管命令行 Claude")
     p.add_argument("--claude-model", default="haiku", help="ping Claude 用的模型（默认 haiku）")
     p.set_defaults(fn=cmd_prime)
+
+    p = sub.add_parser("strategy", help="查看 / 设置选席位的规则")
+    p.add_argument("mode", nargs="?", choices=["balance", "order"])
+    p.set_defaults(fn=cmd_strategy)
 
     p = sub.add_parser("reset", help="清除冷却/禁用")
     p.add_argument("seats", nargs="*")
