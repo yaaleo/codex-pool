@@ -502,7 +502,8 @@ PRIME_STATE = ROOT / "prime_state.json"  # 每个目标下次什么时候再看�
 CLAUDE = "claude"  # 命令行 Claude 当成一个特殊目标
 RETRY_LATER = 1800  # 查不到 / 发送失败：半小时后再试
 RESET_SLACK = 10  # 重置时间过后多等几秒再去看
-LOOKAHEAD = 240  # 定时唤醒时，几分钟内就到期的窗口等它到期再一起处理（12 点启动的窗口 17 点那次正好差几十秒）
+LOOKAHEAD = 540  # 定时检查每 10 分钟一次：下一次检查之前（留 1 分钟余量）会到期的，就等到那一刻再处理，
+                 # 这样每个窗口都在刷新后十几秒内被处理
 
 
 def load_prime_state():
@@ -519,7 +520,7 @@ def save_prime_state(ps):
 
 
 def schedule(ps, name, ts, note):
-    ps[name] = {"next_check": int(ts), "note": note}
+    ps[name] = {"next_check": int(max(ts, time.time() + 30)), "note": note}  # 至少 30 秒后，绝不原地打转
 
 
 def in_quiet_hours(spec, now_dt):
@@ -707,55 +708,92 @@ def prime_claude(ps, a):
     return 0
 
 
-def cmd_prime(a):
-    start = time.time()
-    ROOT.mkdir(parents=True, exist_ok=True)
-    lockf = open(ROOT / "prime.lock", "a+")
+def sleep_until(ts):
+    """按真实时间等：中途 Mac 睡着的话，醒来后按墙上时间算，不会多等。"""
+    while (left := ts - time.time()) > 0:
+        time.sleep(min(left, 15))
+
+
+@contextlib.contextmanager
+def stay_awake():
+    """只在真正联网干活的这几秒里别让 Mac 闲置睡眠；等待期间不挡，不影响日常使用（合盖睡眠本来就挡不住）。"""
+    p = None
+    with contextlib.suppress(OSError):  # -w：万一本进程意外退出，caffeinate 也跟着结束
+        p = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("另一个 prime 正在运行，这次跳过")
-        return 0
+        yield
+    finally:
+        if p:
+            p.terminate()
+
+
+@contextlib.contextmanager
+def prime_lock():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with open(ROOT / "prime.lock", "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        yield
+
+
+def prime_round(a, want, codex_all, auto):
+    """处理此刻已经到期的目标。返回 (退出码, 最新的计划)。"""
+    with prime_lock():
+        ps = load_prime_state()
+        now = time.time()
+
+        def due(n):  # Codex 查询不花 token，手动运行时总是现查；Claude 没法白查，只按记下的重置时间来
+            if a.force or (n != CLAUDE and not auto):
+                return True
+            return ps.get(n, {}).get("next_check", 0) <= now
+
+        codex_due = [n for n in codex_all if due(n)]
+        claude_due = CLAUDE in want and due(CLAUDE)
+        if not auto:
+            for n in [n for n in codex_all if n not in codex_due] + ([CLAUDE] if CLAUDE in want and not claude_due else []):
+                e = ps.get(n, {})
+                plog(f"{n}: {e.get('note', '')}，{fmt_ts(e['next_check'])} 再看")
+        rc = 0
+        if codex_due or claude_due:
+            t0 = time.time()
+            with stay_awake(), ThreadPoolExecutor(max_workers=2) as ex:  # Codex 和 Claude 同时进行
+                futs = ([ex.submit(prime_codex, codex_due, ps, a, t0)] if codex_due else []) + \
+                       ([ex.submit(prime_claude, ps, a)] if claude_due else [])
+                for f in futs:
+                    rc |= f.result()
+            if not a.dry_run:
+                save_prime_state(ps)
+                plog(f"（本次检查用时 {time.time() - t0:.0f} 秒）")
+        return rc, ps
+
+
+def cmd_prime(a):
     if a.auto and in_quiet_hours(a.quiet_hours, dt.datetime.now()):
         return 0
     with locked_state() as st:
         order = list(st["order"])
         disabled = {n for n, s in st["seats"].items() if s.get("disabled")}
     want = a.seats or (order + ([] if a.no_claude else [CLAUDE]))
-    ps = load_prime_state()
-    now = time.time()
-
-    def due(n):  # Codex 查询不花 token，手动运行时总是现查；Claude 没法白查，只按记下的重置时间来
-        if a.force or (n != CLAUDE and not a.auto):
-            return True
-        return ps.get(n, {}).get("next_check", 0) <= now
-
     codex_all = [n for n in want if n != CLAUDE and logged_in(n) and n not in disabled]
-    if a.auto:
-        with contextlib.suppress(OSError):
-            (ROOT / "prime_last_run").write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
-        soon = [ps[n]["next_check"] for n in codex_all + [CLAUDE]
-                if n in want and n in ps and now < ps[n].get("next_check", 0) <= now + LOOKAHEAD]
-        if soon:
-            time.sleep(min(max(soon) - now, LOOKAHEAD) + 2)
-            now = time.time()
-    codex_due = [n for n in codex_all if due(n)]
-    claude_due = CLAUDE in want and due(CLAUDE)
     if not a.auto:
-        for n in [n for n in codex_all if n not in codex_due] + ([CLAUDE] if CLAUDE in want and not claude_due else []):
-            e = ps.get(n, {})
-            plog(f"{n}: {e.get('note', '')}，{fmt_ts(e['next_check'])} 再看")
-    if not codex_due and not claude_due:
-        return 0
+        return prime_round(a, want, codex_all, auto=False)[0]
+
+    # 定时任务：先处理已到期的；下次定时检查之前还会到期的，等到那一刻再处理
+    start = time.time()
+    with contextlib.suppress(OSError):
+        (ROOT / "prime_last_run").write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
     rc = 0
-    with ThreadPoolExecutor(max_workers=2) as ex:  # Codex 和 Claude 同时进行
-        futs = ([ex.submit(prime_codex, codex_due, ps, a, start)] if codex_due else []) + \
-               ([ex.submit(prime_claude, ps, a)] if claude_due else [])
-        for f in futs:
-            rc |= f.result()
-    if not a.dry_run:
-        save_prime_state(ps)
-        plog(f"（本次检查用时 {time.time() - start:.0f} 秒）")
+    for _ in range(30):  # 保险：一次最多处理 30 轮
+        r, ps = prime_round(a, want, codex_all, auto=True)
+        rc |= r
+        # 包括刚才那一轮进行期间到期的（next_check 已经过了的会立刻再来一轮）
+        pending = [ps[n]["next_check"] for n in codex_all + [CLAUDE]
+                   if n in want and n in ps and ps[n].get("next_check", 0) <= start + LOOKAHEAD]
+        if not pending or a.dry_run:
+            break
+        sleep_until(min(pending) + 1)
+        if in_quiet_hours(a.quiet_hours, dt.datetime.now()):
+            break
     return rc
 
 
