@@ -1,0 +1,4 @@
+#!/bin/sh
+# codex-pool-shim：`codex exec` / `codex review` 自动走席位池（~/.codex-pool），其他子命令原样交给真正的 codex。
+# 临时绕过：CODEX_POOL_BYPASS=1 codex exec ...   卸载：删掉这个文件即可。
+exec /usr/bin/python3 "$HOME/.codex-pool/codex_pool.py" shim "$@"

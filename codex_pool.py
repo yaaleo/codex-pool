@@ -7,6 +7,8 @@
   python3 codex_pool.py limits                        向后端查各席位真实用量，并校正冷却
   python3 codex_pool.py run "任务" [-- codex exec 参数]  跑任务，撞限额自动换席位
   python3 codex_pool.py reset [seat...]               清掉冷却 / 禁用标记
+  python3 codex_pool.py shim <codex 参数>             冒充 codex：exec / review 走池子，其余透传
+                                                     （~/.local/bin/codex 就是调这个；CODEX_POOL_BYPASS=1 可绕过）
 
 调度规则：按 init 的顺序取第一个可用席位（默认一直用 seat1）；
 撞到用量上限 / 429 → 该席位进冷却，任务在下一个席位上 resume 接着跑；
@@ -23,6 +25,7 @@ import json
 import os
 import queue
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -64,8 +67,26 @@ def fmt_ts(ts):
     return dt.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
 
 
+SHIM_MARKER = b"codex-pool-shim"
+
+
+def _is_shim(path):
+    try:
+        with open(path, "rb") as f:
+            return SHIM_MARKER in f.read(4096)
+    except OSError:
+        return False
+
+
 def codex_bin():
-    b = os.environ.get("CODEX_BIN") or shutil.which("codex")
+    """真正的 codex（跳过我们自己放在 PATH 上的 codex 包装）。"""
+    b = os.environ.get("CODEX_BIN")
+    if not b:
+        for d in os.environ.get("PATH", "").split(os.pathsep):
+            c = os.path.join(d, "codex")
+            if os.path.isfile(c) and os.access(c, os.X_OK) and not _is_shim(c):
+                b = c
+                break
     if not b and os.path.exists(APP_BUNDLED_CODEX):
         b = APP_BUNDLED_CODEX
     if not b:
@@ -221,6 +242,45 @@ def copy_rollout(src_home, dst_home, thread_id):
     return True
 
 
+def all_seat_names():
+    return sorted(p.name for p in SEATS_DIR.iterdir() if p.is_dir()) if SEATS_DIR.is_dir() else []
+
+
+def ensure_rollout(thread_id, home):
+    """把各席位里最新的那份会话文件搬到 home，让这个席位能 resume / fork 它。"""
+    best = None
+    for n in all_seat_names():
+        f = find_rollout(seat_home(n), thread_id)
+        if f and (best is None or f.stat().st_mtime > best[1].stat().st_mtime):
+            best = (seat_home(n), f)
+    if best and Path(best[0]) != Path(home):
+        mine = find_rollout(home, thread_id)
+        if not mine or mine.stat().st_mtime < best[1].stat().st_mtime:
+            copy_rollout(best[0], home, thread_id)
+    return best is not None
+
+
+def newest_thread(cwd=None):
+    """所有席位里最近的会话（可按工作目录过滤），对应 `resume --last`。"""
+    want = os.path.realpath(cwd) if cwd else None
+    best = None
+    for n in all_seat_names():
+        d = seat_home(n) / "sessions"
+        if not d.is_dir():
+            continue
+        for f in d.rglob("rollout-*.jsonl"):
+            try:
+                with open(f) as fh:
+                    meta = json.loads(fh.readline()).get("payload") or {}
+            except Exception:
+                continue
+            if want and os.path.realpath(meta.get("cwd") or "") != want:
+                continue
+            if best is None or f.stat().st_mtime > best[0]:
+                best = (f.stat().st_mtime, meta.get("id"))
+    return best[1] if best else None
+
+
 # ---------------- 查询额度（codex app-server 的只读方法 account/rateLimits/read） ----------------
 
 def read_rate_limits(name, timeout=40):
@@ -355,16 +415,15 @@ def cmd_limits(a):
 
 def render_item(item):
     t = item.get("type")
-    if t == "agent_message" and item.get("text"):
-        print(item["text"], flush=True)
-    elif t == "command_execution":
+    if t == "command_execution":
         print(f"  $ {item.get('command', '')}  (exit {item.get('exit_code')})", file=sys.stderr, flush=True)
     elif t == "file_change":
         paths = ", ".join(c.get("path", "?") for c in item.get("changes", []))
         print(f"  ✎ {paths}", file=sys.stderr, flush=True)
 
 
-def run_codex(cmd, env, raw, verbose):
+def run_codex(cmd, env, raw, verbose, final_only=False):
+    """final_only：中间的 agent 消息打到 stderr，只把最后一条留给调用方打到 stdout（和 codex exec 的习惯一致）。"""
     p = subprocess.Popen(
         cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, bufsize=1,
@@ -380,7 +439,7 @@ def run_codex(cmd, env, raw, verbose):
     th = threading.Thread(target=drain_stderr, daemon=True)
     th.start()
 
-    res = {"thread_id": None, "failed": None, "last_error": None}
+    res = {"thread_id": None, "failed": None, "last_error": None, "last_message": None}
     try:
         for line in p.stdout:
             if raw:
@@ -400,7 +459,16 @@ def run_codex(cmd, env, raw, verbose):
                 if not m.startswith("Reconnecting"):
                     res["last_error"] = m
             elif t == "item.completed" and not raw:
-                render_item(ev.get("item") or {})
+                item = ev.get("item") or {}
+                if item.get("type") == "agent_message" and item.get("text"):
+                    if final_only:
+                        if res["last_message"]:
+                            print(res["last_message"], file=sys.stderr, flush=True)
+                    else:
+                        print(item["text"], flush=True)
+                    res["last_message"] = item["text"]
+                else:
+                    render_item(item)
         rc = p.wait()
     except KeyboardInterrupt:
         p.terminate()
@@ -416,19 +484,37 @@ def strip_flag(args, flag):
     return [a for a in args if a != flag]
 
 
-def cmd_run(a):
-    if a.prompt_file:
-        prompt = Path(a.prompt_file).read_text()
-    elif a.prompt == "-":
-        prompt = sys.stdin.read()
-    else:
-        prompt = a.prompt
-    if not prompt:
-        sys.exit("需要任务内容：run \"...\" 或 run - < task.txt 或 --prompt-file")
+def opt_value(opts, *names):
+    for i, o in enumerate(opts):
+        if o in names and i + 1 < len(opts):
+            return opts[i + 1]
+        for n in names:
+            if n.startswith("--") and o.startswith(n + "="):
+                return o.split("=", 1)[1]
+    return None
 
-    extra = strip_flag(a.codex_args, "--json")
+
+def prepare_sub(sub, home, opts):
+    """resume / fork 要的会话文件可能在别的席位里：先搬过来；--last 换成全池最新的那个会话。"""
+    if sub[0] not in ("resume", "fork"):
+        return list(sub)
+    args = list(sub[1:])
+    if "--last" in args:
+        cwd = None if "--all" in args else (opt_value(opts, "-C", "--cd") or os.getcwd())
+        tid = newest_thread(cwd)
+        if tid:
+            args = [tid] + [x for x in args if x != "--last"]
+    tid = next((x for x in args if re.fullmatch(r"[0-9a-fA-F-]{32,36}", x)), None)
+    if tid:
+        ensure_rollout(tid, home)
+    return [sub[0], *args]
+
+
+def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=False, verbose=False,
+             limit_cooldown=3600, rate_cooldown=120, max_attempts=0, resume_prompt=DEFAULT_RESUME_PROMPT):
+    """调度核心。opts：codex exec 的选项；prompt：新任务；sub：子命令（resume/fork/review 及其参数），二选一。"""
     codex = codex_bin()
-
+    can_resume = not (sub and sub[0] == "review")  # review 是一次性的，换席位直接重跑
     thread_id = None      # 中断时要接着跑的会话
     thread_home = None    # 最新版会话文件所在的席位目录
     restarted = False
@@ -438,7 +524,7 @@ def cmd_run(a):
         with locked_state() as st:
             if not st["order"]:
                 sys.exit("池子是空的，先 init 再 login")
-            max_attempts = a.max_attempts or 3 * len(st["order"])
+            limit = max_attempts or 3 * len(st["order"])
             now = time.time()
             seat = pick_seat(st, now)
             ready = earliest_ready(st)
@@ -447,10 +533,10 @@ def cmd_run(a):
 
         if seat is None:
             if ready is None:
-                log("没有能用的席位（都没登录或登录失效被禁用），先 status 看看再 login")
+                log("没有能用的席位（都没登录或登录失效被禁用），先 codex-pool status 看看再 login")
                 return 1
-            if not a.wait:
-                log(f"所有席位都在冷却，最早 {fmt_ts(ready)} 恢复。加 --wait 可以自动等")
+            if not wait:
+                log(f"所有席位都在冷却，最早 {fmt_ts(ready)} 恢复（codex-pool limits 可看详情）")
                 return EXIT_ALL_COOLING
             wait_s = max(5, ready - time.time())
             log(f"所有席位都在冷却，睡到 {fmt_ts(ready)}（{int(wait_s // 60)} 分钟）")
@@ -458,27 +544,30 @@ def cmd_run(a):
             continue
 
         attempts += 1
-        if attempts > max_attempts:
+        if attempts > limit:
             log(f"已经换了 {attempts - 1} 次席位还没跑完，停下")
             return 1
 
         home = seat_home(seat)
-        resuming = thread_id is not None
+        resuming = thread_id is not None and can_resume
         if resuming and thread_home and Path(thread_home) != home:
             if not copy_rollout(thread_home, home, thread_id):
                 log("找不到上一个席位的会话文件（是不是加了 --ephemeral？），改为从头重跑")
                 resuming = False
                 thread_id = None
 
-        cmd = [codex, "exec", *extra, "--json"]
         if resuming:
-            cmd += ["resume", thread_id, a.resume_prompt]
+            tail = ["resume", thread_id, resume_prompt]
             log(f"→ {seat}：resume 会话 {thread_id[:8]}…")
+        elif sub:
+            tail = prepare_sub(sub, home, opts)
+            log(f"→ {seat}：codex exec {sub[0]}")
         else:
-            cmd += (["--", prompt] if prompt.startswith("-") else [prompt])
+            tail = ["--", prompt] if prompt.startswith("-") else [prompt]
             log(f"→ {seat}：开始任务")
 
-        res = run_codex(cmd, seat_env(seat), a.raw, a.verbose)
+        cmd = [codex, "exec", "--json", *opts, *tail]
+        res = run_codex(cmd, seat_env(seat), raw, verbose, final_only)
         if res["thread_id"]:
             thread_id, thread_home = res["thread_id"], home
 
@@ -487,6 +576,8 @@ def cmd_run(a):
                 s = st["seats"].setdefault(seat, {})
                 s["last_ok"] = time.time()
                 s.pop("last_error", None)
+            if final_only and res["last_message"]:
+                print(res["last_message"], flush=True)
             log(f"✓ 完成（席位 {seat}，会话 {thread_id}）")
             return 0
 
@@ -498,7 +589,7 @@ def cmd_run(a):
             if not reset and kind == "limit":
                 # 报错里没写恢复时间（比如 "out of credits"），去问后端这个席位哪个窗口满了、几点重置
                 _, reset = limits_verdict(read_rate_limits(seat))
-            default = a.limit_cooldown if kind == "limit" else a.rate_cooldown
+            default = limit_cooldown if kind == "limit" else rate_cooldown
             until = max(reset + RESET_MARGIN, time.time() + MIN_COOLDOWN) if reset else time.time() + default
             with locked_state() as st:
                 s = st["seats"].setdefault(seat, {})
@@ -513,7 +604,7 @@ def cmd_run(a):
                 s = st["seats"].setdefault(seat, {})
                 s["disabled"] = True
                 s["last_error"] = msg[:300]
-            log(f"✗ {seat} 登录失效，已禁用。修复：python3 {sys.argv[0]} login {seat}")
+            log(f"✗ {seat} 登录失效，已禁用。修复：codex-pool login {seat}")
             continue
 
         if resuming and not restarted:
@@ -523,8 +614,119 @@ def cmd_run(a):
             attempts -= 1
             continue
 
+        if final_only and res["last_message"]:
+            print(res["last_message"], flush=True)
         log(f"✗ 任务失败（不是限流，不换席位）：{msg[:500]}")
         return res["rc"] or 1
+
+
+def cmd_run(a):
+    if a.prompt_file:
+        prompt = Path(a.prompt_file).read_text()
+    elif a.prompt == "-":
+        prompt = sys.stdin.read()
+    else:
+        prompt = a.prompt
+    if not prompt:
+        sys.exit("需要任务内容：run \"...\" 或 run - < task.txt 或 --prompt-file")
+    return run_pool(strip_flag(a.codex_args, "--json"), prompt=prompt, raw=a.raw, wait=a.wait,
+                    verbose=a.verbose, limit_cooldown=a.limit_cooldown, rate_cooldown=a.rate_cooldown,
+                    max_attempts=a.max_attempts, resume_prompt=a.resume_prompt)
+
+
+# ---------------- 冒充 `codex` 命令（~/.local/bin/codex 包装会调到这里） ----------------
+
+EXEC_VALUE_OPTS = {
+    "-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env", "-m", "--model",
+    "--local-provider", "-p", "--profile", "-s", "--sandbox", "-C", "--cd", "--add-dir", "--thread-source",
+    "--cyber-access-program", "--output-schema", "--color", "-o", "--output-last-message",
+}
+EXEC_MULTI_OPTS = {"-i", "--image"}
+EXEC_SUBCOMMANDS = {"resume", "fork", "review"}
+
+
+def split_exec_args(rest):
+    """把 `codex exec` 后面的参数拆成 (选项, 任务, 子命令及其参数)。"""
+    opts, prompt, sub = [], None, None
+    i = 0
+    while i < len(rest):
+        x = rest[i]
+        if x == "--":
+            if prompt is None and i + 1 < len(rest):
+                prompt = rest[i + 1]
+            break
+        if x.startswith("--") and "=" in x:
+            opts.append(x)
+        elif x in EXEC_VALUE_OPTS:
+            opts.extend(rest[i:i + 2])
+            i += 2
+            continue
+        elif x in EXEC_MULTI_OPTS:  # 和 codex 一样贪婪地吃掉后面的文件名
+            opts.append(x)
+            i += 1
+            while i < len(rest) and not rest[i].startswith("-"):
+                opts.append(rest[i])
+                i += 1
+            continue
+        elif x.startswith("-") and x != "-":
+            opts.append(x)
+        elif prompt is None and x in EXEC_SUBCOMMANDS:
+            sub = rest[i:]
+            break
+        elif prompt is None:
+            prompt = x
+        else:
+            opts.append(x)
+        i += 1
+    return opts, prompt, sub
+
+
+def read_piped_stdin():
+    """stdin 是管道且已有数据（或已结束）才读；没人写的管道不等，免得卡住。"""
+    if sys.stdin is None or sys.stdin.isatty():
+        return None
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], 0.3)
+    except (OSError, ValueError):
+        return None
+    return sys.stdin.read() if ready else None
+
+
+def shim_main(args):
+    real = codex_bin()
+
+    def passthrough():
+        os.execv(real, [real, *args])
+
+    if os.environ.get("CODEX_POOL_BYPASS") or not args or not STATE_FILE.exists():
+        passthrough()
+    if args[0] == "review":  # 顶层 codex review 的参数是 codex exec review 的子集
+        rest = args
+    elif args[0] in ("exec", "e"):
+        rest = args[1:]
+    else:
+        passthrough()  # 交互式 TUI、login、mcp 等原样交给真 codex（用你平时的 ~/.codex）
+    if not rest or rest[0] == "help" or any(x in ("-h", "--help", "-V", "--version") for x in rest):
+        passthrough()
+
+    opts, prompt, sub = split_exec_args(rest)
+    raw = "--json" in opts
+    opts = strip_flag(opts, "--json")
+    if sub:
+        if "-" in sub[1:]:
+            data = sys.stdin.read() if not sys.stdin.isatty() else ""
+            sub = [data if x == "-" else x for x in sub]
+    else:
+        if prompt in (None, "-"):
+            prompt = sys.stdin.read() if not sys.stdin.isatty() else None
+        else:
+            piped = read_piped_stdin()
+            if piped and piped.strip():
+                prompt = f"{prompt}\n\n<stdin>\n{piped.rstrip()}\n</stdin>"
+        if not prompt or not prompt.strip():
+            print("codex exec：没有任务内容（参数或 stdin 都是空的）", file=sys.stderr)
+            return 2
+    return run_pool(opts, prompt=prompt, sub=sub, raw=raw, final_only=not raw)
 
 
 # ---------------- 管理命令 ----------------
@@ -686,6 +888,8 @@ def main(argv=None):
     p.set_defaults(fn=cmd_run)
 
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["shim"]:
+        return shim_main(argv[1:]) or 0
     codex_args = []
     if "--" in argv:  # `--` 之后的全部原样交给 codex exec
         i = argv.index("--")
