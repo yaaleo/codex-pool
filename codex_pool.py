@@ -6,6 +6,7 @@
   python3 codex_pool.py status [--check]              看各席位账号 / 冷却 / 禁用
   python3 codex_pool.py limits                        向后端查各席位真实用量，并校正冷却
   python3 codex_pool.py run "任务" [-- codex exec 参数]  跑任务，撞限额自动换席位
+  python3 codex_pool.py prime [seat...] [--dry-run]   5 小时窗口没开始计时的席位，发个极小任务让它开始倒计时
   python3 codex_pool.py reset [seat...]               清掉冷却 / 禁用标记
   python3 codex_pool.py shim <codex 参数>             冒充 codex：exec / review 走池子，其余透传
                                                      （~/.local/bin/codex 就是调这个；CODEX_POOL_BYPASS=1 可绕过）
@@ -409,6 +410,134 @@ def cmd_limits(a):
                 s.pop("cooldown_until", None)
                 s.pop("last_error", None)
                 print(f"{'':8s} └ 后端显示可用，已解除冷却")
+
+
+# ---------------- prime：给还没开始计时的 5 小时窗口发一个极小任务，让它开始倒计时 ----------------
+
+PRIME_PROMPT = "Reply with exactly: OK"
+PRIME_LOG = ROOT / "prime.log"
+
+
+def plog(msg):
+    line = f"[{time.strftime('%m-%d %H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    with contextlib.suppress(OSError), open(PRIME_LOG, "a") as f:
+        f.write(line + "\n")
+
+
+def window_started(w, now):
+    """5 小时窗口是否已经在计时。没开始的窗口，后端给的重置时间总是「现在 + 窗口长度」（每查一次往后挪）。"""
+    if not w:
+        return None
+    reset, mins = w.get("resetsAt"), w.get("windowDurationMins")
+    if (w.get("usedPercent") or 0) > 0:
+        return True
+    if not reset or not mins:
+        return None
+    return (now + mins * 60) - reset > 120
+
+
+def query_with_retry(names, tries=4, gap=30):
+    """并行查额度；刚从睡眠唤醒时网络可能还没好，全部失败就等一会儿再试。"""
+    results = {}
+    for i in range(tries):
+        todo = [n for n in names if not results.get(n)]
+        threads = [threading.Thread(target=lambda n=n: results.__setitem__(n, read_rate_limits(n))) for n in todo]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if all(results.get(n) for n in names) or i == tries - 1:
+            break
+        time.sleep(gap)
+    return results
+
+
+def prime_seat(name, effort, model=None, tries=3, gap=30):
+    """在这个席位上跑一次极小的 codex exec。返回 (成功?, 说明)。"""
+    workdir = ROOT / "prime-workdir"  # 空目录：没有 AGENTS.md、没有代码，上下文最小
+    workdir.mkdir(parents=True, exist_ok=True)
+    cmd = [codex_bin(), "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
+           "-c", f'model_reasoning_effort="{effort}"', "-C", str(workdir)]
+    if model:
+        cmd += ["-m", model]
+    cmd.append(PRIME_PROMPT)
+    why = "?"
+    for i in range(tries):
+        try:
+            p = subprocess.run(cmd, env=seat_env(name), stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=300)
+            out, rc = p.stdout, p.returncode
+        except subprocess.TimeoutExpired:
+            out, rc = "", -1
+        usage, err = None, None
+        for line in out.splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("type") == "turn.completed":
+                usage = ev.get("usage") or {}
+            elif ev.get("type") == "turn.failed":
+                err = (ev.get("error") or {}).get("message") or err
+            elif ev.get("type") == "error" and not str(ev.get("message", "")).startswith("Reconnecting"):
+                err = ev.get("message") or err
+        if usage is not None and rc == 0:
+            return True, (f"tokens 输入 {usage.get('input_tokens', '?')}（缓存 {usage.get('cached_input_tokens', '?')}）"
+                          f" 输出 {usage.get('output_tokens', '?')}")
+        why = err or f"codex 退出码 {rc}"
+        if classify(why) in ("limit", "auth"):
+            break  # 撞上限 / 登录失效，重试没用
+        if i < tries - 1:
+            time.sleep(gap)
+    return False, why[:300]
+
+
+def cmd_prime(a):
+    with locked_state() as st:
+        names = a.seats or list(st["order"])
+        disabled = {n for n in names if st["seats"].get(n, {}).get("disabled")}
+    names = [n for n in names if logged_in(n) and n not in disabled]
+    if not names:
+        plog("prime：没有已登录且可用的席位")
+        return 1
+    results = query_with_retry(names)
+    now = time.time()
+    todo = []
+    for n in names:
+        res = results.get(n)
+        snap = (res or {}).get("rateLimits") or {}
+        w = snap.get("primary")
+        usable, _ = limits_verdict(res)
+        started = window_started(w, now)
+        if not res:
+            plog(f"{n}: 查不到额度（网络？），照样尝试启动")
+            todo.append(n)
+        elif usable is False:
+            plog(f"{n}: 已撞上限，跳过（5小时 {fmt_window(w)}）")
+        elif started and not a.force:
+            plog(f"{n}: 窗口已在计时，跳过（5小时 {fmt_window(w)}）")
+        else:
+            plog(f"{n}: 窗口{'已在计时，但 --force' if started else '未开始'} → {'（dry-run，不启动）' if a.dry_run else '启动'}")
+            todo.append(n)
+    if a.dry_run or not todo:
+        return 0
+
+    rc = 0
+    for n in todo:
+        ok, info = prime_seat(n, a.effort, a.model)
+        plog(f"{n}: {'已发送' if ok else '失败'}：{info}")
+        if not ok:
+            rc = 1
+            if classify(info) == "auth":
+                with locked_state() as st:
+                    st["seats"].setdefault(n, {})["disabled"] = True
+    time.sleep(5)  # 给后端一点时间记账
+    after = query_with_retry(todo, tries=2, gap=10)
+    for n in todo:
+        snap = (after.get(n) or {}).get("rateLimits") or {}
+        plog(f"{n}: 现在 5小时 {fmt_window(snap.get('primary'))}；每周 {fmt_window(snap.get('secondary'))}")
+    return rc
 
 
 # ---------------- 跑一次 codex exec ----------------
@@ -870,6 +999,14 @@ def main(argv=None):
     p.add_argument("seats", nargs="*")
     p.add_argument("--no-sync", action="store_true", help="只看，不改冷却状态")
     p.set_defaults(fn=cmd_limits)
+
+    p = sub.add_parser("prime", help="给 5 小时窗口还没开始计时的席位发一个极小任务，让它开始倒计时")
+    p.add_argument("seats", nargs="*")
+    p.add_argument("--force", action="store_true", help="窗口已在计时也照样发（用来测一次花多少）")
+    p.add_argument("--dry-run", action="store_true", help="只判断，不发任务")
+    p.add_argument("--effort", default="low", help="推理强度（默认 low）")
+    p.add_argument("--model", help="指定模型（默认用配置里的）")
+    p.set_defaults(fn=cmd_prime)
 
     p = sub.add_parser("reset", help="清除冷却/禁用")
     p.add_argument("seats", nargs="*")
