@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(os.environ.get("CODEX_POOL_ROOT", str(Path.home() / ".codex-pool"))).expanduser()
@@ -497,11 +498,10 @@ def prime_seat(name, effort, model=None, tries=2, gap=20):
     return False, why[:300]
 
 
-PRIME_BUDGET = 300  # 一次检查最多跑 5 分钟，剩下的留给下次（合盖唤醒时别一直醒着）
 PRIME_STATE = ROOT / "prime_state.json"  # 每个目标下次什么时候再看：{"seat1": {"next_check": epoch, "note": "..."}}
 CLAUDE = "claude"  # 命令行 Claude 当成一个特殊目标
 RETRY_LATER = 1800  # 查不到 / 发送失败：半小时后再试
-RESET_SLACK = 20  # 重置时间过后多等几秒再去看
+RESET_SLACK = 10  # 重置时间过后多等几秒再去看
 LOOKAHEAD = 240  # 定时唤醒时，几分钟内就到期的窗口等它到期再一起处理（12 点启动的窗口 17 点那次正好差几十秒）
 
 
@@ -659,12 +659,10 @@ def prime_codex(names, ps, a, start):
     if a.dry_run or not todo:
         return 0
     rc, sent = 0, []
-    for n in todo:
-        if time.time() - start > PRIME_BUDGET:
-            plog(f"{n}: 这次已经跑了 {PRIME_BUDGET // 60} 分钟，留给下次")
-            rc = 1
-            continue
-        ok, info = prime_seat(n, a.effort, a.model)
+    # 几个席位同时发：合盖时定时唤醒只醒 45 秒左右，要在这段时间里做完
+    with ThreadPoolExecutor(max_workers=len(todo)) as ex:
+        outcomes = list(ex.map(lambda n: (n, *prime_seat(n, a.effort, a.model)), todo))
+    for n, ok, info in outcomes:
         plog(f"{n}: {'已发送' if ok else '失败'}：{info}")
         if ok:
             sent.append(n)
@@ -675,7 +673,7 @@ def prime_codex(names, ps, a, start):
             with locked_state() as st:
                 st["seats"].setdefault(n, {})["disabled"] = True
     if sent:
-        time.sleep(5)  # 给后端一点时间记账
+        time.sleep(3)  # 给后端一点时间记账
         after = query_with_retry(sent, tries=2, gap=10)
         for n in sent:
             snap = (after.get(n) or {}).get("rateLimits") or {}
@@ -750,12 +748,14 @@ def cmd_prime(a):
     if not codex_due and not claude_due:
         return 0
     rc = 0
-    if codex_due:
-        rc |= prime_codex(codex_due, ps, a, start)
-    if claude_due:
-        rc |= prime_claude(ps, a)
+    with ThreadPoolExecutor(max_workers=2) as ex:  # Codex 和 Claude 同时进行
+        futs = ([ex.submit(prime_codex, codex_due, ps, a, start)] if codex_due else []) + \
+               ([ex.submit(prime_claude, ps, a)] if claude_due else [])
+        for f in futs:
+            rc |= f.result()
     if not a.dry_run:
         save_prime_state(ps)
+        plog(f"（本次检查用时 {time.time() - start:.0f} 秒）")
     return rc
 
 
