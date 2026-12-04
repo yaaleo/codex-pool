@@ -4,7 +4,7 @@
 <dict>
   <!-- codex-pool：保证接下来三天每天 06:00:30、12:00:30、17:00:30 都排了一次"从睡眠中唤醒"。
        合盖时 Mac 会在这几个时间短暂醒来，用户那边的 com.codexpool.prime 就会补跑一次检查。
-       卸载：sudo sh ~/.codex-pool/wake/uninstall.sh -->
+       卸载：在 codex-pool 目录里 sudo sh wake/uninstall.sh -->
   <key>Label</key><string>com.codexpool.wake</string>
   <key>ProgramArguments</key>
   <array>

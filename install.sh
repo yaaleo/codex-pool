@@ -6,6 +6,7 @@
 #   sh install.sh --prime        再开启定时预热（macOS launchd，每 10 分钟看一眼，22:00-6:00 静默）
 #   sh install.sh --claude       只装命令行 claude（用 Claude 桌面 App 自带的那份，macOS）
 # 合盖定时唤醒另装：sudo sh wake/install.sh
+# ~/.local/bin 里已经有你自己的 codex / claude 时，shim 装到 ~/.codex-pool/bin，按提示把它排到 PATH 前面。
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 ROOT="${CODEX_POOL_ROOT:-$HOME/.codex-pool}"
@@ -40,8 +41,12 @@ for arg in "$@"; do
         install -m 755 "$here/bin/codex" "$BIN/codex"
         say "✓ codex exec / review 已接入席位池（临时绕过：CODEX_POOL_BYPASS=1）" \
             "✓ codex exec / review now go through the pool (bypass once: CODEX_POOL_BYPASS=1)"
-      else
-        say "! $BIN/codex 已存在且不是本项目的，没动它" "! $BIN/codex exists and isn't ours; left it alone"
+      else  # 那里是你自己装的 codex：shim 放到别处，排在 PATH 前面
+        mkdir -p "$ROOT/bin"
+        install -m 755 "$here/bin/codex" "$ROOT/bin/codex"
+        say "✓ codex shim 装在 $ROOT/bin/codex（$BIN/codex 是你自己的 codex，没动）。把它排到 PATH 最前面：" \
+            "✓ codex shim installed at $ROOT/bin/codex ($BIN/codex is your own codex; left it alone). Put it first on PATH:"
+        printf '    export PATH="%s/bin:$PATH"\n' "$ROOT"
       fi ;;
     --claude)
       if grep -q codex-pool-claude-shim "$BIN/claude" 2>/dev/null; then
@@ -69,11 +74,21 @@ for arg in "$@"; do
       P="$HOME/Library/LaunchAgents/com.codexpool.prime.plist"
       mkdir -p "$(dirname "$P")"
       sed "s#__ROOT__#$ROOT#g" "$here/launchd/com.codexpool.prime.plist" > "$P"
+      # 定时任务用你现在的 PATH 找 codex / claude（npm、Homebrew 装的也能找到）；
+      # 设了 CODEX_BIN / CLAUDE_BIN 就照它们的来。CODEX_POOL_ROOT 也带上，自定义的位置定时任务也认
+      plutil -replace EnvironmentVariables.PATH -string "$PATH:/usr/bin:/bin:/usr/sbin:/sbin" "$P"
+      plutil -replace EnvironmentVariables.CODEX_POOL_ROOT -string "$ROOT" "$P"
+      if [ -n "${CODEX_BIN:-}" ]; then plutil -replace EnvironmentVariables.CODEX_BIN -string "$CODEX_BIN" "$P"; fi
+      if [ -n "${CLAUDE_BIN:-}" ]; then plutil -replace EnvironmentVariables.CLAUDE_BIN -string "$CLAUDE_BIN" "$P"; fi
       plutil -lint "$P" >/dev/null
       launchctl bootout "gui/$(id -u)/com.codexpool.prime" 2>/dev/null || true
       launchctl bootstrap "gui/$(id -u)" "$P"
       say "✓ 定时预热已开启（日志：$ROOT/prime.log；合盖也要准点：sudo sh wake/install.sh）" \
-          "✓ Scheduled priming is on (log: $ROOT/prime.log; for lid-closed wakes: sudo sh wake/install.sh)" ;;
+          "✓ Scheduled priming is on (log: $ROOT/prime.log; for lid-closed wakes: sudo sh wake/install.sh)"
+      say "  它用你现在的 PATH 找 codex / claude；以后挪了位置，重新运行一次 sh install.sh --prime" \
+          "  It finds codex / claude through your current PATH; if you move them, run sh install.sh --prime again"
+      say "  还是找不到的话，把路径写死：CODEX_BIN=/path/to/codex CLAUDE_BIN=/path/to/claude sh install.sh --prime" \
+          "  Still not found? Pin them: CODEX_BIN=/path/to/codex CLAUDE_BIN=/path/to/claude sh install.sh --prime" ;;
     *) say "不认识的参数：$arg" "Unknown option: $arg"; exit 1 ;;
   esac
 done

@@ -7,9 +7,10 @@ Every feature is optional, use only what you need:
   prime   start idle 5-hour windows early with a one-line request (scheduled: install.sh --prime)
   limits  every seat's quota at a glance
 
-  codex-pool add NAME [--claude] [--home PATH|default] [--no-pool] [--no-prime]
+  codex-pool add NAME [--claude] [--home PATH|default] [--no-pool] [--no-prime] [--reserve]
   codex-pool init seat1 seat2 ...                      shortcut: add several Codex seats
-  codex-pool login NAME | remove NAME | status | limits
+  codex-pool login NAME [--device-auth] [--open-browser]
+  codex-pool remove NAME | status | limits
   codex-pool run [--claude] "task" [-- extra args]     run one task on the pool
   codex-pool claude [claude args]                      Claude Code on the Claude seat with the most quota
   codex-pool prime [NAME...] [--dry-run]               start idle 5-hour windows
@@ -19,11 +20,18 @@ Every feature is optional, use only what you need:
 Scheduling (balance, the default): among seats of the right kind that aren't cooling down, prefer the
 highest "weekly % left / hours until the weekly reset", so quota that would expire unused goes first and
 the seats drain together. Seats nearly out of their 5-hour window go last; resume prefers the seat that
-owns the session. Usage limit / 429 -> that seat cools down and the task resumes on the next seat (the
-session file is copied over); 401 / expired login -> the seat is disabled until you log in again.
+owns the session. Reserve seats (add --reserve, e.g. the account you also use in an app) are used only
+when no other seat of their kind is available. Usage limit / 429 -> that seat cools down and the task
+resumes on the next seat (the session file is copied over); 401 / expired login -> the seat is disabled
+until you log in again.
+
+Logging in a Claude seat doesn't let the browser open by itself (one click there would bind whatever
+account it is signed in to): the login link goes to the clipboard and the terminal, to paste into a
+private window. --open-browser, and seats on your usual login (--home default), keep the old way.
 
 Environment: CODEX_POOL_ROOT (default ~/.codex-pool), CODEX_BIN / CLAUDE_BIN (the real CLIs),
-CODEX_POOL_LANG (zh / en), CODEX_POOL_BYPASS=1 (the shims pass everything straight through).
+CODEX_POOL_LANG (zh / en), CODEX_POOL_BYPASS=1 (the shims pass everything straight through),
+CODEX_POOL_NO_CLIPBOARD=1 (Claude logins leave the clipboard alone).
 """
 import argparse
 import base64
@@ -36,9 +44,11 @@ import plistlib
 import queue
 import re
 import select
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -128,20 +138,28 @@ def _is_shim(path, marker=SHIM_MARKER):
         return False
 
 
-def codex_bin():
-    """真正的 codex（跳过我们自己放在 PATH 上的 codex 包装）。"""
+CODEX_MISSING = T("找不到 codex：装一下 `npm i -g @openai/codex`，或设 CODEX_BIN=/path/to/codex"
+                  "（定时任务里找不到的话，重新运行 sh install.sh --prime）",
+                  "codex not found: install it with `npm i -g @openai/codex`, or set CODEX_BIN=/path/to/codex "
+                  "(if only the scheduled job can't find it, re-run sh install.sh --prime)")
+
+
+def codex_path():
+    """真正的 codex（跳过我们自己放在 PATH 上的 codex 包装），找不到返回 None。"""
     b = os.environ.get("CODEX_BIN")
+    if b:
+        return b if os.path.exists(b) else None
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        c = os.path.join(d, "codex")
+        if os.path.isfile(c) and os.access(c, os.X_OK) and not _is_shim(c):
+            return c
+    return APP_BUNDLED_CODEX if os.path.exists(APP_BUNDLED_CODEX) else None
+
+
+def codex_bin():
+    b = codex_path()
     if not b:
-        for d in os.environ.get("PATH", "").split(os.pathsep):
-            c = os.path.join(d, "codex")
-            if os.path.isfile(c) and os.access(c, os.X_OK) and not _is_shim(c):
-                b = c
-                break
-    if not b and os.path.exists(APP_BUNDLED_CODEX):
-        b = APP_BUNDLED_CODEX
-    if not b:
-        sys.exit(T("找不到 codex。装一下 `npm i -g @openai/codex`，或设 CODEX_BIN=/path/to/codex",
-                   "codex not found. Install it with `npm i -g @openai/codex`, or set CODEX_BIN=/path/to/codex"))
+        sys.exit(CODEX_MISSING)
     return b
 
 
@@ -313,10 +331,18 @@ def ready_seats(st, now, kind=CODEX):
             if usable(st, n) and st["seats"].get(n, {}).get("cooldown_until", 0) <= now]
 
 
+def is_reserve(st, name):
+    """备用席位：只在同类的其它席位都用不了（冷却 / 撞线 / 未登录 / 禁用）时才调度，比如你在 App 里要用的那个号。"""
+    return bool(st["seats"].get(name, {}).get("reserve"))
+
+
 def pick_seat(st, now, preferred=None, kind=CODEX):
     ready = ready_seats(st, now, kind)
     if not ready:
         return None
+    main = [n for n in ready if not is_reserve(st, n)]
+    if main:  # 有非备用的席位能用，就只在它们里面挑（resume 也不回备用席位，会话会搬过去）
+        ready = main
     if preferred in ready and not seat_low(st, preferred, now):
         return preferred  # resume：回到会话原来的席位
     if st.get("strategy", "balance") == "order":
@@ -541,8 +567,11 @@ def newest_thread(cwd=None):
 
 def read_rate_limits(name, timeout=40):
     """返回后端给这个席位的用量快照（dict），失败返回 None。"""
+    b = codex_path()
+    if not b:
+        return None
     try:
-        p = subprocess.Popen([codex_bin(), "app-server"], env=seat_env(name), stdin=subprocess.PIPE,
+        p = subprocess.Popen([b, "app-server"], env=seat_env(name), stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
     except OSError:
         return None
@@ -655,6 +684,8 @@ def cmd_limits(a):
         sys.exit(T(f"没有这些席位：{', '.join(unknown)}", f"No such seats: {', '.join(unknown)}"))
     codex_names = [n for n in names if kinds[n] == CODEX]
     claude_names = [n for n in names if kinds[n] == CLAUDE]
+    if codex_names and not codex_path():
+        print(CODEX_MISSING, file=sys.stderr)
     results = {}
     threads = [threading.Thread(target=lambda n=n: results.__setitem__(n, read_rate_limits(n)))
                for n in codex_names if logged_in(n)]
@@ -725,8 +756,9 @@ def cmd_limits(a):
             if strat == "balance" and len(ready) > 1:
                 print(T(f"{label} 优先级（每周剩余% ÷ 离每周重置的小时数，越大越先用）：",
                         f"{label} priority (weekly % left ÷ hours to the weekly reset, highest first): ") +
-                      "  ".join(f"{n} {seat_score(st, n, now):.2f}"
-                                for n in sorted(ready, key=lambda n: -seat_score(st, n, now))))
+                      "  ".join(f"{n} {seat_score(st, n, now):.2f}" + (T("（备用）", " (reserve)")
+                                                                         if is_reserve(st, n) else "")
+                                for n in sorted(ready, key=lambda n: (is_reserve(st, n), -seat_score(st, n, now)))))
             nxt = pick_seat(st, now, kind=kind)
             print(T(f"新的 {label} 任务会先用：{nxt or '（没有可用席位）'}",
                     f"Next {label} task goes to: {nxt or '(no seat available)'}")
@@ -855,7 +887,7 @@ def claude_bin():
     """真正的 claude（跳过我们自己的 claude shim）。"""
     b = os.environ.get("CLAUDE_BIN")
     if b:
-        return b
+        return b if os.path.exists(b) else None
     for d in os.environ.get("PATH", "").split(os.pathsep) + [str(Path.home() / ".local/bin")]:
         c = os.path.join(d, "claude")
         if os.path.isfile(c) and os.access(c, os.X_OK) and not _is_shim(c, CLAUDE_SHIM_MARKER):
@@ -970,6 +1002,11 @@ def ping_claude(name, model):
 
 def prime_codex(names, ps, a, start):
     now = time.time()
+    if not codex_path():  # 别报成"没联网"：说清楚是找不到 codex
+        plog(CODEX_MISSING + T("；Codex 席位 6 小时后再看", "; checking the Codex seats again in 6 hours"))
+        for n in names:
+            schedule(ps, n, now + 6 * 3600, T("找不到 codex", "codex not found"))
+        return 1
     results = query_with_retry(names, tries=2 if a.auto else 3, gap=15)
     remember_limits(results)
     if not any(results.get(n) for n in names):
@@ -1033,7 +1070,14 @@ def prime_codex(names, ps, a, start):
 def prime_claude(name, ps, a):
     """一个 Claude 席位：到时间了就发一句话（Claude 没法免费查窗口有没有在计时，只能按上次拿到的重置时间来）。"""
     now = time.time()
-    if not claude_bin() or not logged_in(name):
+    if not claude_bin():
+        plog(f"{name}: " + T("找不到 claude（设 CLAUDE_BIN=/path/to/claude；定时任务里找不到的话，重新运行 "
+                             "sh install.sh --prime），6 小时后再看",
+                             "claude not found (set CLAUDE_BIN=/path/to/claude; if only the scheduled job can't find "
+                             "it, re-run sh install.sh --prime); checking again in 6 hours"))
+        schedule(ps, name, now + 6 * 3600, T("找不到 claude", "claude not found"))
+        return 1
+    if not logged_in(name):
         plog(f"{name}: " + T(f"命令行 Claude 没登录（运行 codex-pool login {name}），6 小时后再看",
                              f"Claude CLI not logged in (run codex-pool login {name}); checking again in 6 hours"))
         schedule(ps, name, now + 6 * 3600, T("未登录", "not logged in"))
@@ -2094,12 +2138,16 @@ def read_identity(name):
         return {"email": "?", "plan": d.get("auth_mode")}
 
 
-CLAUDE_SHARED = ("CLAUDE.md", "settings.json", "agents", "commands", "skills", "output-styles")
+CLAUDE_SHARED = ("CLAUDE.md", "settings.json", "keybindings.json", "agents", "commands", "skills", "output-styles",
+                 "plugins")
+CODEX_SHARED = ("AGENTS.md", "AGENTS.override.md", "prompts", "skills", "rules")
 
 
 def prepare_seat_dir(name, share=True):
-    """新席位的目录。Codex 席位共用一份 config.toml；Claude 席位默认用符号链接共用你 ~/.claude 里的
-    CLAUDE.md、settings.json、agents / commands / skills，改一处处处生效。用你自己目录的席位一律不动。"""
+    """新席位的目录，让它用起来和你平时的 codex / claude 一样：
+    Codex 席位共用一份 config.toml（第一次从你的 ~/.codex/config.toml 复制），并用符号链接共用 ~/.codex 里的
+    AGENTS.md、prompts 等；Claude 席位用符号链接共用 ~/.claude 里的 CLAUDE.md、settings.json、agents、skills 等。
+    改一处处处生效。用你自己目录的席位一律不动。"""
     h = seat_cfg(name).get("home")
     if h == "default":
         return
@@ -2110,20 +2158,28 @@ def prepare_seat_dir(name, share=True):
     if provider(name) == CODEX:
         SHARED_DIR.mkdir(parents=True, exist_ok=True)
         shared_cfg = SHARED_DIR / "config.toml"
+        mine = Path.home() / ".codex" / "config.toml"
         if not shared_cfg.exists():
-            shared_cfg.write_text(T("# 所有席位共用的 codex 配置（model、sandbox 等）\n",
-                                    "# Codex config shared by all seats (model, sandbox, ...)\n"))
+            if mine.is_file():
+                shutil.copy2(mine, shared_cfg)
+                print(T(f"Codex 席位共用的配置从你的 ~/.codex/config.toml 复制而来：{shared_cfg}",
+                        f"The config shared by Codex seats starts as a copy of your ~/.codex/config.toml: {shared_cfg}"))
+            else:
+                shared_cfg.write_text(T("# 所有 Codex 席位共用的配置（model、sandbox 等）\n",
+                                        "# Codex config shared by all seats (model, sandbox, ...)\n"))
         link = home / "config.toml"
         if not link.exists() and not link.is_symlink():
             link.symlink_to(shared_cfg)
-    elif share:
-        for item in CLAUDE_SHARED:
-            src, link = Path.home() / ".claude" / item, home / item
-            if src.exists() and not link.exists() and not link.is_symlink():
-                link.symlink_to(src)
+        items, base = (CODEX_SHARED if share else ()), Path.home() / ".codex"
+    else:
+        items, base = (CLAUDE_SHARED if share else ()), Path.home() / ".claude"
+    for item in items:
+        src, link = base / item, home / item
+        if src.exists() and not link.exists() and not link.is_symlink():
+            link.symlink_to(src)
 
 
-def add_seat(name, kind, home=None, pool=None, prime=None, share=True):
+def add_seat(name, kind, home=None, pool=None, prime=None, share=True, reserve=None):
     """添加或修改一个席位，返回是不是新加的。"""
     if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
         sys.exit(T(f"席位名只能用字母数字 . _ -：{name}", f"Seat names may only use letters, digits, . _ -: {name}"))
@@ -2144,6 +2200,8 @@ def add_seat(name, kind, home=None, pool=None, prime=None, share=True):
             s["pool"] = pool
         if prime is not None:
             s["prime"] = prime
+        if reserve is not None:
+            s["reserve"] = reserve
         if name not in st["order"]:
             st["order"].append(name)
         _sync_cfg(st)
@@ -2156,13 +2214,17 @@ def add_seat(name, kind, home=None, pool=None, prime=None, share=True):
 
 
 def cmd_add(a):
-    kind = CLAUDE if a.claude else CODEX
-    new = add_seat(a.name, kind, a.home, a.pool, a.prime, share=not a.no_share)
+    with locked_state() as st:
+        existing = (st["seats"].get(a.name) or {}).get("provider")
+    kind = CLAUDE if a.claude else (existing or CODEX)  # 改已有的席位时不用再写 --claude
+    new = add_seat(a.name, kind, a.home, a.pool, a.prime, share=not a.no_share, reserve=a.reserve)
     with locked_state() as st:
         s = dict(st["seats"][a.name])
     where = T("你平时的登录", "your usual login") if s.get("home") == "default" else str(seat_home(a.name))
     flags = (T("进池子", "pool") if s.get("pool", True) else T("不进池子", "no pool")) + " · " + \
-            (T("预热", "prime") if s.get("prime", True) else T("不预热", "no prime"))
+            (T("预热", "prime") if s.get("prime", True) else T("不预热", "no prime")) + \
+            (T(" · 备用（其它席位都用不了时才用）", " · reserve (used only when no other seat is available)")
+             if s.get("reserve") else "")
     print(T(f"{'已添加' if new else '已更新'} {kind} 席位 {a.name}：{where}（{flags}）",
             f"{'Added' if new else 'Updated'} {kind} seat {a.name}: {where} ({flags})"))
     if not logged_in(a.name):
@@ -2212,6 +2274,88 @@ def cmd_remove(a):
     print(T(f"已删除它的登录和目录（{home}）", f"Deleted its login and directory ({home})"))
 
 
+def clipboard_cmd():
+    """把一行文字放进剪贴板的命令：macOS 用 pbcopy，Linux 用 wl-copy（Wayland）或 xclip（X11）。
+    都没有，或者设了 CODEX_POOL_NO_CLIPBOARD，就返回 None：不碰剪贴板。"""
+    if os.environ.get("CODEX_POOL_NO_CLIPBOARD"):
+        return None
+    for tool, needs, extra in (("pbcopy", None, []), ("wl-copy", "WAYLAND_DISPLAY", []),
+                               ("xclip", "DISPLAY", ["-selection", "clipboard"])):
+        path = shutil.which(tool)
+        if path and (needs is None or os.environ.get(needs)):
+            return [path, *extra]
+    return None
+
+
+def write_open_stubs(d, clip):
+    """在目录 d 里放 open / xdg-open 两个替身。claude auth login 想打开浏览器时会调到它们：浏览器不开，
+    登录链接放进剪贴板（clip 是剪贴板命令，None 就不放），再写进 d/login-url。返回这个文件。"""
+    url_file = d / "login-url"
+    copy = f"printf '%s' \"$a\" | {shlex.join(clip)} >/dev/null 2>&1\n      " if clip else ""
+    script = ("#!/bin/sh\n"
+              "# codex-pool: stands in for open / xdg-open while `claude auth login` runs, so no browser opens by itself\n"
+              "for a in \"$@\"; do\n"
+              "  case \"$a\" in\n"
+              "    http://*|https://*)\n"
+              f"      {copy}printf '%s\\n' \"$a\" >> {shlex.quote(str(url_file))} ;;\n"
+              "  esac\n"
+              "done\n"
+              "exit 0\n")
+    for name in ("open", "xdg-open"):
+        (d / name).write_text(script)
+        (d / name).chmod(0o755)
+    return url_file
+
+
+def _show_login_link(url_file, stop, copied):
+    """open 替身记下登录链接后，在终端里完整打印一次：没有剪贴板工具时也能自己复制。"""
+    while True:
+        with contextlib.suppress(OSError):
+            data = url_file.read_text()
+            if "\n" in data:  # 整行写完了
+                head = T("登录链接（已复制到剪贴板）：", "Login link (copied to your clipboard):") if copied \
+                    else T("登录链接：", "Login link:")
+                print(f"\n{head}\n{data.splitlines()[0]}\n", flush=True)
+                return
+        if stop.wait(0.2):  # 登录结束了就不再等
+            return
+
+
+def claude_login_no_browser(b, name):
+    """claude auth login，但不让它自己打开浏览器：浏览器里多半登着你的主账号，点一下"授权"就绑错了号。
+    PATH 最前面放一个临时目录，里面的 open / xdg-open 替身把登录链接放进剪贴板，再打印出来，粘贴到无痕窗口里登录。"""
+    clip = clipboard_cmd()
+    keys = "Cmd+Shift+N" if sys.platform == "darwin" else "Ctrl+Shift+N"
+    where = T("会复制到剪贴板，也会打印在下面", "will be copied to your clipboard and printed below") if clip else \
+        T("会打印在下面", "will be printed below")
+    print(T(f"这次不会自动打开浏览器（浏览器里登着哪个账号，点一下“授权”就绑定哪个）。登录链接{where}：\n"
+            f"  1. 先关掉所有无痕窗口：Chrome 的无痕窗口共用一个登录状态。\n"
+            f"  2. 新开一个无痕窗口（Chrome：{keys}）。\n"
+            f"  3. 把链接粘贴进去，登录 {name} 要用的那个账号。\n"
+            f"  4. 如果网页上显示一串代码，把它粘贴回这个终端。\n"
+            f"（想照旧让浏览器自己打开：codex-pool login {name} --open-browser）",
+            f"The browser won't open by itself (one click there would give this seat whatever account it's signed\n"
+            f"in to). The login link {where}:\n"
+            f"  1. Close all private windows first: in Chrome they share one session.\n"
+            f"  2. Open a new private window (Chrome: {keys}).\n"
+            f"  3. Paste the link and sign in with the account meant for {name}.\n"
+            f"  4. If the page shows a code, paste it back into this terminal.\n"
+            f"(To let the browser open by itself as before: codex-pool login {name} --open-browser)"), flush=True)
+    env = seat_env(name)
+    with tempfile.TemporaryDirectory(prefix="codex-pool-login-") as d:  # 用完连同替身一起删掉
+        url_file = write_open_stubs(Path(d), clip)
+        env["PATH"] = os.pathsep.join([d] + ([env["PATH"]] if env.get("PATH") else []))
+        env["BROWSER"] = str(Path(d) / "open")  # 有的程序按 $BROWSER 打开链接：也指向替身
+        stop = threading.Event()
+        watcher = threading.Thread(target=_show_login_link, args=(url_file, stop, bool(clip)), daemon=True)
+        watcher.start()
+        try:
+            return subprocess.call([b, "auth", "login"], env=env)
+        finally:
+            stop.set()
+            watcher.join(timeout=2)
+
+
 def cmd_login(a):
     with locked_state() as st:
         known = a.seat in st["seats"]
@@ -2225,11 +2369,18 @@ def cmd_login(a):
                        "claude not found: install Claude Code, or set CLAUDE_BIN=/path/to/claude"))
         if not is_default_home(a.seat):
             seat_home(a.seat).mkdir(parents=True, exist_ok=True)
-        print(T("会弹浏览器登录 Claude。浏览器里当前登录的 claude.ai 账号就是会被绑定的账号，\n"
-                "多账号时建议把链接复制到无痕窗口打开。",
-                "A browser window opens to log in to Claude. Whichever claude.ai account is signed in there\n"
-                "is the one this seat gets. With several accounts, open the link in a private window."))
-        rc = subprocess.call([b, "auth", "login"], env=seat_env(a.seat))
+        if a.device_auth:
+            print(T("（--device-auth 只对 Codex 席位有效，Claude 照常用浏览器登录）",
+                    "(--device-auth only applies to Codex seats; Claude logs in through the browser as usual)"))
+        if a.open_browser or is_default_home(a.seat):  # 你平时的登录：照旧让浏览器自己打开
+            print(T("会弹浏览器登录 Claude。浏览器里当前登录的 claude.ai 账号就是会被绑定的账号，\n"
+                    "多账号时建议把打印出来的链接复制到无痕窗口打开。",
+                    "A browser window opens to log in to Claude. Whichever claude.ai account is signed in there\n"
+                    "is the one this seat gets. With several accounts, paste the printed link into a private window."),
+                  flush=True)
+            rc = subprocess.call([b, "auth", "login"], env=seat_env(a.seat))
+        else:
+            rc = claude_login_no_browser(b, a.seat)
         ident = read_identity(a.seat)
     else:
         if a.device_auth:
@@ -2250,8 +2401,20 @@ def cmd_login(a):
                 f"{a.seat} is now logged in as {ident.get('email')} ({ident.get('plan')})"))
         with locked_state() as st:
             s = st["seats"].setdefault(a.seat, {})
-            s.pop("disabled", None)
-            s.pop("cooldown_until", None)
+            for k in ("disabled", "cooldown_until", "last_error", "limits", "limits_tried"):
+                s.pop(k, None)  # 可能是上一个账号留下的
+            same_kind = [n for n in seat_names(st, provider(a.seat)) if n != a.seat]
+        with prime_lock():  # 下一轮预热马上重新看这个席位，不沿用旧账号 / 未登录时排的时间
+            ps = load_prime_state()
+            if ps.pop(a.seat, None) is not None:
+                save_prime_state(ps)
+        email = ident.get("email")
+        twins = [n for n in same_kind if email and email != "?" and (read_identity(n) or {}).get("email") == email]
+        if twins:  # 浏览器里登着的还是上一个账号：多半是没用无痕窗口
+            print(T(f"⚠ {', '.join(twins)} 登录的也是 {email}：同一个账号共享同一份额度。"
+                    f"用无痕窗口重新运行 codex-pool login {a.seat}，登录另一个账号",
+                    f"⚠ {', '.join(twins)} is logged into {email} too, and one account means one quota. "
+                    f"Run codex-pool login {a.seat} again and sign in with another account in a private window"))
     return rc
 
 
@@ -2282,7 +2445,8 @@ def cmd_status(a):
         notes = ([T("你平时的登录", "your usual login")] if s.get("home") == "default" else
                  [s["home"]] if s.get("home") else []) + \
                 ([] if s.get("pool", True) else [T("不进池子", "no pool")]) + \
-                ([] if s.get("prime", True) else [T("不预热", "no prime")])
+                ([] if s.get("prime", True) else [T("不预热", "no prime")]) + \
+                ([T("备用", "reserve")] if s.get("reserve") else [])
         print(f"{name:{nw}s} {kind:6s} {state:{24 if UI_LANG == 'zh' else 26}s} {who}"
               + (f"  ({' · '.join(notes)})" if notes else ""))
         if s.get("last_error") and not ok:
@@ -2363,9 +2527,13 @@ def main(argv=None):
                    help=T("让任务调度用这个席位（默认开）", "route tasks to this seat (default: on)"))
     p.add_argument("--prime", action=argparse.BooleanOptionalAction, default=None,
                    help=T("给这个席位提前开始倒计时（默认开）", "start this seat's 5-hour windows early (default: on)"))
+    p.add_argument("--reserve", action=argparse.BooleanOptionalAction, default=None,
+                   help=T("备用席位：只在同类的其它席位都用不了时才调度（比如你在 App 里要用的号；默认关）",
+                          "reserve seat: tasks go here only when no other seat of its kind is available "
+                          "(e.g. the account you use in an app; default: off)"))
     p.add_argument("--no-share", action="store_true",
-                   help=T("Claude 席位不共用 ~/.claude 里的 CLAUDE.md、settings.json 等",
-                          "Claude seats: don't share CLAUDE.md, settings.json etc. from ~/.claude"))
+                   help=T("不用符号链接共用你 ~/.claude 或 ~/.codex 里的 CLAUDE.md / AGENTS.md、settings.json、skills 等",
+                          "don't link CLAUDE.md / AGENTS.md, settings.json, skills etc. from your ~/.claude or ~/.codex"))
     p.set_defaults(fn=cmd_add)
 
     p = sub.add_parser("remove", help=T("从池子里去掉一个席位", "remove a seat from the pool"))
@@ -2389,8 +2557,13 @@ def main(argv=None):
 
     p = sub.add_parser("login", help=T("给一个席位登录", "log a seat in"))
     p.add_argument("seat")
-    p.add_argument("--device-auth", action="store_true", help=T("设备码登录，适合多账号/远程机器",
-                                                                "device-code login (handy for many accounts / remote machines)"))
+    p.add_argument("--device-auth", action="store_true", help=T("Codex 席位：设备码登录，适合多账号 / 远程机器",
+                                                                "Codex seats: device-code login (handy for many "
+                                                                "accounts / remote machines)"))
+    p.add_argument("--open-browser", action="store_true",
+                   help=T("Claude 席位：照旧让浏览器自己打开（默认不打开：登录链接放进剪贴板，粘贴到无痕窗口里登录）",
+                          "Claude seats: let the browser open by itself, as before (default: it doesn't; the login "
+                          "link goes to your clipboard for a private window)"))
     p.set_defaults(fn=cmd_login)
 
     p = sub.add_parser("status", help=T("查看席位状态", "show seat status"))

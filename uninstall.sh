@@ -19,10 +19,22 @@ rm -f "$HOME/Library/LaunchAgents/com.codexpool.prime.plist"
 [ -L "$BIN/codex-pool" ] && rm -f "$BIN/codex-pool" && say "✓ 已删除 codex-pool 命令" "✓ Removed the codex-pool command"
 grep -q codex-pool-shim "$BIN/codex" 2>/dev/null && rm -f "$BIN/codex" && say "✓ 已删除 codex shim" "✓ Removed the codex shim"
 grep -q claude-cli-wrapper "$BIN/claude" 2>/dev/null && rm -f "$BIN/claude" && say "✓ 已删除命令行 claude" "✓ Removed the claude CLI wrapper"
+grep -q codex-pool-shim "$ROOT/bin/codex" 2>/dev/null && rm -f "$ROOT/bin/codex" && say "✓ 已删除 codex shim（$ROOT/bin/codex）" "✓ Removed the codex shim ($ROOT/bin/codex)"
 for f in "$BIN/claude" "$ROOT/bin/claude"; do
   grep -q codex-pool-claude-shim "$f" 2>/dev/null && rm -f "$f" && say "✓ 已删除 claude shim（$f）" "✓ Removed the claude shim ($f)"
 done
 rmdir "$ROOT/bin" 2>/dev/null
-if [ "$1" = --purge ]; then rm -rf "$ROOT" && say "✓ 已删除 $ROOT（含各席位登录）" "✓ Deleted $ROOT (including seat logins)"; fi
+if [ "$1" = --purge ]; then
+  # Claude 的登录可能存在钥匙串里，删目录之前先正常登出（只登出 ~/.codex-pool 里的席位，你平时的登录不动）
+  if [ -f "$ROOT/codex_pool.py" ] && [ -f "$ROOT/state.json" ]; then
+    for n in $(/usr/bin/python3 -c 'import json, sys
+st = json.load(open(sys.argv[1]))
+print(" ".join(n for n in st.get("order", []) if (st.get("seats", {}).get(n) or {}).get("provider") == "claude"
+               and not st["seats"][n].get("home")))' "$ROOT/state.json" 2>/dev/null); do
+      /usr/bin/python3 "$ROOT/codex_pool.py" remove "$n" --delete-login >/dev/null 2>&1 && say "✓ 已登出 Claude 席位 $n" "✓ Logged out Claude seat $n"
+    done
+  fi
+  rm -rf "$ROOT" && say "✓ 已删除 $ROOT（含各席位登录和会话记录）" "✓ Deleted $ROOT (including seat logins and session history)"
+fi
 [ -f /Library/LaunchDaemons/com.codexpool.wake.plist ] && say "还装着合盖定时唤醒，卸载：sudo sh wake/uninstall.sh" "The lid-closed wake is still installed; remove it with: sudo sh wake/uninstall.sh"
 exit 0

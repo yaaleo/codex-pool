@@ -1,6 +1,6 @@
 #!/bin/sh
 # 让 Mac 每天 6:00、12:00、17:00（各过 30 秒）从睡眠中醒来一次，codex-pool 合盖时也能检查。
-# 用法：sudo sh ~/.codex-pool/wake/install.sh      （加 test HH:MM:SS：今天这个时间再排一次测试唤醒）
+# 用法：在 codex-pool 目录里 sudo sh wake/install.sh      （加 test HH:MM:SS：今天这个时间再排一次测试唤醒）
 set -e
 # 输出语言，规则和 codex-pool 一样：CODEX_POOL_LANG > `codex-pool lang` 的设置 > LC_ALL / LC_MESSAGES / LANG > macOS 系统语言
 zh() {

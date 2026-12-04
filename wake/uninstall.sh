@@ -1,5 +1,5 @@
 #!/bin/sh
-# 卸载定时唤醒：sudo sh ~/.codex-pool/wake/uninstall.sh
+# 卸载定时唤醒：在 codex-pool 目录里 sudo sh wake/uninstall.sh
 # 输出语言，规则和 codex-pool 一样：CODEX_POOL_LANG > `codex-pool lang` 的设置 > LC_ALL / LC_MESSAGES / LANG > macOS 系统语言
 zh() {
   for v in "${CODEX_POOL_LANG:-}" \
