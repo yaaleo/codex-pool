@@ -87,7 +87,7 @@ sudo sh wake/install.sh              # also wake on time at 6:00 / 12:00 / 17:00
 codex-pool prime --dry-run           # see what it would do right now
 ```
 
-> ℹ️ The CLI's own messages are currently in Chinese. Commands, flags and exit codes are the same in every language.
+> 🌐 Output follows your system language (English or Chinese). Pin it with `codex-pool lang en` / `codex-pool lang zh`, or set `CODEX_POOL_LANG`.
 
 ## 📟 Commands
 
@@ -100,6 +100,7 @@ codex-pool prime --dry-run           # see what it would do right now
 | `codex-pool run "task" [-- codex exec args]` | Run a task without the shim |
 | `codex-pool prime [seat…\|claude] [--dry-run]` | Start idle 5-hour windows early |
 | `codex-pool strategy [balance\|order]` | Seat selection: quota-balanced (default) or fixed order |
+| `codex-pool lang [auto\|zh\|en]` | Output language: follow the system (default), or pin Chinese / English |
 | `codex-pool reset [seat…]` | Clear cooldown / disabled flags |
 
 Exit code `75` means every seat is cooling down. Run `codex-pool limits` to see which seat frees up first, and when.
@@ -153,6 +154,7 @@ This project grew step by step out of one long conversation with [Claude Code](h
 | v0.12 | Handled within seconds of a reset; sleep is held off only for the few seconds of network work |
 | v0.13 | Quota-aware seat balancing |
 | v1.0 | Packaging: README, one-step install / uninstall, launchd templates, lid-closed wake |
+| v1.1 | Bilingual output: English or Chinese, following the system language (`codex-pool lang` to pin) |
 
 ## ❓ FAQ
 

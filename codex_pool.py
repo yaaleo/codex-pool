@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
-"""codex-pool：把多个 Codex 席位（每个一个独立 CODEX_HOME）缝成一个池子。
+"""codex-pool: stitch several Codex seats (each with its own CODEX_HOME) into one pool.
 
-  python3 codex_pool.py init seat1 seat2 seat3        建席位目录
-  python3 codex_pool.py login seat1 [--device-auth]   给某个席位登录
-  python3 codex_pool.py status [--check]              看各席位账号 / 冷却 / 禁用
-  python3 codex_pool.py limits                        向后端查各席位真实用量，并校正冷却
-  python3 codex_pool.py run "任务" [-- codex exec 参数]  跑任务，撞限额自动换席位
+  python3 codex_pool.py init seat1 seat2 seat3        create seats
+  python3 codex_pool.py login seat1 [--device-auth]   log a seat in
+  python3 codex_pool.py status [--check]              accounts / cooldowns / disabled seats
+  python3 codex_pool.py limits                        read real usage from the backend, fix up cooldowns
+  python3 codex_pool.py run "task" [-- codex exec args]  run a task, switching seats on usage limits
   python3 codex_pool.py prime [seat...|claude] [--dry-run]
-                                                     5 小时窗口没开始计时的，发个极小任务让它开始倒计时
-                                                     （Codex 先免费查再发；Claude 查不了，按上次拿到的重置时间来）
-  python3 codex_pool.py reset [seat...]               清掉冷却 / 禁用标记
-  python3 codex_pool.py strategy [balance|order]      选席位的规则（默认 balance）
-  python3 codex_pool.py shim <codex 参数>             冒充 codex：exec / review 走池子，其余透传
-                                                     （~/.local/bin/codex 就是调这个；CODEX_POOL_BYPASS=1 可绕过）
+                                                     start idle 5-hour windows with a tiny request
+                                                     (Codex: free quota query first; Claude: from the last known reset)
+  python3 codex_pool.py reset [seat...]               clear cooldown / disabled flags
+  python3 codex_pool.py strategy [balance|order]      seat selection rule (default: balance)
+  python3 codex_pool.py lang [auto|zh|en]             output language (default: follow the system)
+  python3 codex_pool.py shim <codex args>             stand in for codex: exec / review go through the pool,
+                                                     everything else passes through untouched
+                                                     (~/.local/bin/codex calls this; CODEX_POOL_BYPASS=1 bypasses it)
 
-调度规则（balance，默认）：在没冷却的席位里，先用「每周剩余额度 ÷ 离每周重置还有几小时」最大的——
-用不完就会作废的额度先用，几个席位一起往下走，不会出现一个先被用空、只能在剩下的里面轮；
-5 小时窗口快见底的往后放；resume 优先回到会话原来的席位（缓存还在）。额度每 10 分钟最多查一次（免费）。
-（order：按 init 的顺序，永远先用第一个。）
-撞到用量上限 / 429 → 该席位进冷却，任务在下一个席位上 resume 接着跑；
-401 / 登录失效 → 该席位标记禁用，等你重新 login。
+Scheduling (balance, the default): among seats that aren't cooling down, prefer the highest
+"weekly % left / hours until the weekly reset", so quota that would expire unused goes first and
+the seats drain together. Seats nearly out of their 5-hour window go last; resume prefers the seat
+that owns the session (warm cache). Quota is re-read at most every 10 minutes (the query is free).
+(order: always the first available seat, in init order.)
+Usage limit / 429 -> that seat cools down and the task resumes on the next seat;
+401 / expired login -> the seat is disabled until you log in again.
 
-环境变量：CODEX_POOL_ROOT（默认 ~/.codex-pool）、CODEX_BIN（codex 可执行文件路径）
+Environment: CODEX_POOL_ROOT (default ~/.codex-pool), CODEX_BIN (path to the real codex),
+CODEX_POOL_LANG (zh / en, overrides `lang`).
 """
 import argparse
 import base64
@@ -30,6 +34,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import plistlib
 import queue
 import re
 import select
@@ -49,11 +54,43 @@ STATE_FILE = ROOT / "state.json"
 LOCK_FILE = ROOT / "state.lock"
 APP_BUNDLED_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 
+
+def _lang_code(v):
+    v = str(v or "").strip().lower()
+    if v in ("", "auto", "c", "posix") or v.startswith("c."):
+        return None
+    return "zh" if v.startswith("zh") else "en"
+
+
+def detect_lang():
+    """输出语言：CODEX_POOL_LANG > `codex-pool lang` 的设置 > LC_ALL / LC_MESSAGES / LANG > macOS 系统语言 > 英文。"""
+    got = _lang_code(os.environ.get("CODEX_POOL_LANG"))
+    if not got:
+        with contextlib.suppress(Exception):
+            got = _lang_code(json.loads(STATE_FILE.read_text()).get("lang"))
+    for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        got = got or _lang_code(os.environ.get(k))
+    if not got and sys.platform == "darwin":
+        with contextlib.suppress(Exception):
+            with open(Path.home() / "Library/Preferences/.GlobalPreferences.plist", "rb") as f:
+                got = _lang_code((plistlib.load(f).get("AppleLanguages") or [""])[0])
+    return got or "en"
+
+
+UI_LANG = detect_lang()
+
+
+def T(zh, en):
+    """按当前输出语言挑一句。"""
+    return zh if UI_LANG == "zh" else en
+
 EXIT_ALL_COOLING = 75  # EX_TEMPFAIL：所有席位都在冷却
 MIN_COOLDOWN = 60
 RESET_MARGIN = 30
-DEFAULT_RESUME_PROMPT = (
-    "上一轮因为账号用量限制被中断了。请检查当前工作区状态，从中断的地方继续完成原任务，不要重复已完成的步骤。"
+DEFAULT_RESUME_PROMPT = T(
+    "上一轮因为账号用量限制被中断了。请检查当前工作区状态，从中断的地方继续完成原任务，不要重复已完成的步骤。",
+    "The previous turn was interrupted by an account usage limit. Check the current state of the workspace and "
+    "continue the original task from where it stopped. Don't repeat steps that are already done.",
 )
 
 # 额度是按成员算的（实测同一工作空间的两个成员用量各自独立），所以只冷却撞线的那个席位
@@ -98,7 +135,8 @@ def codex_bin():
     if not b and os.path.exists(APP_BUNDLED_CODEX):
         b = APP_BUNDLED_CODEX
     if not b:
-        sys.exit("找不到 codex。装一下 `npm i -g @openai/codex`，或设 CODEX_BIN=/path/to/codex")
+        sys.exit(T("找不到 codex。装一下 `npm i -g @openai/codex`，或设 CODEX_BIN=/path/to/codex",
+                   "codex not found. Install it with `npm i -g @openai/codex`, or set CODEX_BIN=/path/to/codex"))
     return b
 
 
@@ -453,8 +491,9 @@ def fmt_window(w):
     if not w:
         return "-"
     used = w.get("usedPercent")
-    left = f"剩 {max(0, 100 - used)}%" if isinstance(used, int) else "剩 ?"
-    reset = f"，{fmt_ts(w['resetsAt'])} 重置" if w.get("resetsAt") else ""
+    pct = f"{max(0, 100 - used)}%" if isinstance(used, int) else "?"
+    left = T(f"剩 {pct}", f"{pct} left")
+    reset = T(f"，{fmt_ts(w['resetsAt'])} 重置", f", resets {fmt_ts(w['resetsAt'])}") if w.get("resetsAt") else ""
     return f"{left}{reset}"
 
 
@@ -462,7 +501,7 @@ def fmt_credits(c):
     if not c:
         return "-"
     if c.get("unlimited"):
-        return "不限"
+        return T("不限", "unlimited")
     return str(c.get("balance") or 0) if c.get("hasCredits") else "0"
 
 
@@ -482,38 +521,42 @@ def cmd_limits(a):
     with locked_state() as st:
         for name in names:
             if not logged_in(name):
-                print(f"{name:8s} 未登录")
+                print(f"{name:8s} {T('未登录', 'not logged in')}")
                 continue
             res = results.get(name)
             if not res:
-                print(f"{name:8s} 查询失败（网络或登录问题）")
+                print(f"{name:8s} {T('查询失败（网络或登录问题）', 'query failed (network or login problem)')}")
                 continue
             snap = res.get("rateLimits") or {}
             can_use, reset = limits_verdict(res)
-            verdict = "可用" if can_use else f"已撞上限（{snap.get('rateLimitReachedType') or '?'}）"
-            print(f"{name:8s} 5小时 {fmt_window(snap.get('primary')):22s} "
-                  f"每周 {fmt_window(snap.get('secondary')):22s} "
-                  f"空间额度 {fmt_credits(snap.get('credits')):4s} → {verdict}")
+            hit = snap.get('rateLimitReachedType') or '?'
+            verdict = T("可用", "available") if can_use else T(f"已撞上限（{hit}）", f"limit reached ({hit})")
+            ww = 22 if UI_LANG == "zh" else 28
+            print(f"{name:8s} {T('5小时', '5h')} {fmt_window(snap.get('primary')):{ww}s} "
+                  f"{T('每周', 'week')} {fmt_window(snap.get('secondary')):{ww}s} "
+                  f"{T('空间额度', 'credits')} {fmt_credits(snap.get('credits')):4s} → {verdict}")
             if a.no_sync:
                 continue
             s = st["seats"].setdefault(name, {})
             if can_use is False and reset:
                 s["cooldown_until"] = reset + RESET_MARGIN
                 s["last_error"] = f"rateLimits: {snap.get('rateLimitReachedType')}"
-                print(f"{'':8s} └ 冷却设为到 {fmt_ts(s['cooldown_until'])}")
+                print(f"{'':8s} └ {T('冷却设为到', 'cooling down until')} {fmt_ts(s['cooldown_until'])}")
             elif can_use and s.get("cooldown_until", 0) > now:
                 s.pop("cooldown_until", None)
                 s.pop("last_error", None)
-                print(f"{'':8s} └ 后端显示可用，已解除冷却")
+                print(f"{'':8s} └ {T('后端显示可用，已解除冷却', 'backend says available, cooldown cleared')}")
     with locked_state() as st:
         now = time.time()
         strat = st.get("strategy", "balance")
         ready = [n for n in st["order"] if usable(st, n) and st["seats"].get(n, {}).get("cooldown_until", 0) <= now]
         if strat == "balance" and ready:
-            print("优先级（每周剩余% ÷ 离每周重置的小时数，越大越先用）：" +
+            print(T("优先级（每周剩余% ÷ 离每周重置的小时数，越大越先用）：",
+                    "Priority (weekly % left ÷ hours to the weekly reset, highest first): ") +
                   "  ".join(f"{n} {seat_score(st, n, now):.2f}" for n in sorted(ready, key=lambda n: -seat_score(st, n, now))))
         nxt = pick_seat(st, now)
-        print(f"新任务会先用：{nxt or '（没有可用席位）'}" + ("" if strat == "balance" else "（order 规则：按顺序）"))
+        print(T(f"新任务会先用：{nxt or '（没有可用席位）'}", f"Next task goes to: {nxt or '(no seat available)'}")
+              + ("" if strat == "balance" else T("（order 规则：按顺序）", " (order rule: in sequence)")))
 
 
 # ---------------- prime：给还没开始计时的 5 小时窗口发一个极小任务，让它开始倒计时 ----------------
@@ -589,9 +632,9 @@ def prime_seat(name, effort, model=None, tries=2, gap=20):
             elif ev.get("type") == "error" and not str(ev.get("message", "")).startswith("Reconnecting"):
                 err = ev.get("message") or err
         if usage is not None and rc == 0:
-            return True, (f"tokens 输入 {usage.get('input_tokens', '?')}（缓存 {usage.get('cached_input_tokens', '?')}）"
-                          f" 输出 {usage.get('output_tokens', '?')}")
-        why = err or f"codex 退出码 {rc}"
+            ti, tc, to = (usage.get(k, "?") for k in ("input_tokens", "cached_input_tokens", "output_tokens"))
+            return True, T(f"tokens 输入 {ti}（缓存 {tc}） 输出 {to}", f"tokens: {ti} in ({tc} cached), {to} out")
+        why = err or T(f"codex 退出码 {rc}", f"codex exit code {rc}")
         if classify(why) in ("limit", "auth"):
             break  # 撞上限 / 登录失效，重试没用
         if i < tries - 1:
@@ -692,7 +735,7 @@ def ping_claude(model):
                            text=True, timeout=120)
         out, err, rc = p.stdout, p.stderr, p.returncode
     except subprocess.TimeoutExpired:
-        return False, "超时", None
+        return False, T("超时", "timed out"), None
     reset, result, infos, windows = None, None, [], {}
     for line in out.splitlines():
         try:
@@ -714,18 +757,23 @@ def ping_claude(model):
     if result and not result.get("is_error") and rc == 0:
         u = result.get("usage") or {}
         cost = result.get("total_cost_usd")
-        info = (f"tokens 输入 {u.get('input_tokens', '?')}（读缓存 {u.get('cache_read_input_tokens', 0)}，"
-                f"写缓存 {u.get('cache_creation_input_tokens', 0)}） 输出 {u.get('output_tokens', '?')}"
-                + (f"，按 API 价约 ${cost:.5f}" if isinstance(cost, (int, float)) else ""))
-        for k, label in (("five_hour", "5小时"), ("seven_day", "每周")):
+        ti, tr, tw, to = (u.get("input_tokens", "?"), u.get("cache_read_input_tokens", 0),
+                          u.get("cache_creation_input_tokens", 0), u.get("output_tokens", "?"))
+        info = T(f"tokens 输入 {ti}（读缓存 {tr}，写缓存 {tw}） 输出 {to}",
+                 f"tokens: {ti} in ({tr} cache read, {tw} cache write), {to} out")
+        if isinstance(cost, (int, float)):
+            info += T(f"，按 API 价约 ${cost:.5f}", f", ~${cost:.5f} at API prices")
+        for k, label in (("five_hour", T("5小时", "5h")), ("seven_day", T("每周", "week"))):
             wv = windows.get(k) or {}
             util, r = wv.get("utilization"), _epoch(wv.get("resetsAt"))
             if isinstance(util, (int, float)):
-                info += f"；{label} 剩 {max(0, round(100 - util * 100))}%" + (f"，{fmt_ts(r)} 重置" if r else "")
+                pct = max(0, round(100 - util * 100))
+                info += T(f"；{label} 剩 {pct}%", f"; {label} {pct}% left") + \
+                    (T(f"，{fmt_ts(r)} 重置", f", resets {fmt_ts(r)}") if r else "")
         if not reset and infos:
-            info += f"；限额事件 {json.dumps(infos, ensure_ascii=False)[:300]}"
+            info += T("；限额事件 ", "; rate-limit events ") + json.dumps(infos, ensure_ascii=False)[:300]
         return True, info, reset
-    why = (result or {}).get("result") or (err.strip().splitlines() or [f"claude 退出码 {rc}"])[-1]
+    why = (result or {}).get("result") or (err.strip().splitlines() or [T(f"claude 退出码 {rc}", f"claude exit code {rc}")])[-1]
     return False, str(why)[:300], reset
 
 
@@ -736,9 +784,10 @@ def prime_codex(names, ps, a, start):
     results = query_with_retry(names, tries=2 if a.auto else 3, gap=15)
     remember_limits(results)
     if not any(results.get(n) for n in names):
-        plog("Codex 席位都查不到额度（多半没联网，比如刚从睡眠醒来），半小时后再试")
+        plog(T("Codex 席位都查不到额度（多半没联网，比如刚从睡眠醒来），半小时后再试",
+               "Couldn't read quota for any Codex seat (probably offline, e.g. just woke from sleep); retrying in 30 min"))
         for n in names:
-            schedule(ps, n, now + RETRY_LATER, "查不到额度")
+            schedule(ps, n, now + RETRY_LATER, T("查不到额度", "quota unavailable"))
         return 1
     todo = []
     for n in names:
@@ -748,16 +797,20 @@ def prime_codex(names, ps, a, start):
         usable, reset = limits_verdict(res)
         started = window_started(w, now)
         if not res:
-            plog(f"{n}: 查不到额度（其他席位能查到，说明网络是通的），照样尝试启动")
+            plog(f"{n}: " + T("查不到额度（其他席位能查到，说明网络是通的），照样尝试启动",
+                              "quota unavailable (other seats answered, so the network is up); trying anyway"))
             todo.append(n)
         elif usable is False:
-            plog(f"{n}: 已撞上限，跳过（5小时 {fmt_window(w)}）")
-            schedule(ps, n, (reset or now + 3600) + RESET_SLACK, "已撞上限")
+            plog(f"{n}: " + T(f"已撞上限，跳过（5小时 {fmt_window(w)}）", f"limit reached, skipping (5h {fmt_window(w)})"))
+            schedule(ps, n, (reset or now + 3600) + RESET_SLACK, T("已撞上限", "limit reached"))
         elif started and not a.force:
-            plog(f"{n}: 窗口已在计时，{fmt_ts(w['resetsAt'])} 重置后再看")
-            schedule(ps, n, w["resetsAt"] + RESET_SLACK, "窗口在计时")
+            plog(f"{n}: " + T(f"窗口已在计时，{fmt_ts(w['resetsAt'])} 重置后再看",
+                              f"window already running; checking again after it resets at {fmt_ts(w['resetsAt'])}"))
+            schedule(ps, n, w["resetsAt"] + RESET_SLACK, T("窗口在计时", "window running"))
         else:
-            plog(f"{n}: 窗口{'已在计时，但 --force' if started else '未开始'} → {'（dry-run，不启动）' if a.dry_run else '启动'}")
+            how = T("已在计时，但 --force", "already running, but --force") if started else T("未开始", "not started")
+            act = T("（dry-run，不启动）", "(dry run, not starting)") if a.dry_run else T("启动", "starting")
+            plog(f"{n}: " + T(f"窗口{how} → {act}", f"window {how} → {act}"))
             todo.append(n)
     if a.dry_run or not todo:
         return 0
@@ -766,12 +819,12 @@ def prime_codex(names, ps, a, start):
     with ThreadPoolExecutor(max_workers=len(todo)) as ex:
         outcomes = list(ex.map(lambda n: (n, *prime_seat(n, a.effort, a.model)), todo))
     for n, ok, info in outcomes:
-        plog(f"{n}: {'已发送' if ok else '失败'}：{info}")
+        plog(f"{n}: " + (T("已发送：", "sent: ") if ok else T("失败：", "failed: ")) + info)
         if ok:
             sent.append(n)
             continue
         rc = 1
-        schedule(ps, n, time.time() + RETRY_LATER, f"发送失败：{info[:80]}")
+        schedule(ps, n, time.time() + RETRY_LATER, T("发送失败：", "send failed: ") + info[:80])
         if classify(info) == "auth":
             with locked_state() as st:
                 st["seats"].setdefault(n, {})["disabled"] = True
@@ -782,32 +835,37 @@ def prime_codex(names, ps, a, start):
         for n in sent:
             snap = (after.get(n) or {}).get("rateLimits") or {}
             w = snap.get("primary") or {}
-            plog(f"{n}: 现在 5小时 {fmt_window(w)}；每周 {fmt_window(snap.get('secondary'))}")
-            schedule(ps, n, (w.get("resetsAt") or time.time() + 5 * 3600) + RESET_SLACK, "刚启动")
+            plog(f"{n}: " + T(f"现在 5小时 {fmt_window(w)}；每周 {fmt_window(snap.get('secondary'))}",
+                              f"now 5h {fmt_window(w)}; week {fmt_window(snap.get('secondary'))}"))
+            schedule(ps, n, (w.get("resetsAt") or time.time() + 5 * 3600) + RESET_SLACK, T("刚启动", "just started"))
     return rc
 
 
 def prime_claude(ps, a):
     now = time.time()
     if not claude_bin() or not claude_logged_in():
-        plog("claude: 命令行 Claude 没登录（运行 `claude auth login`），6 小时后再看")
-        schedule(ps, CLAUDE, now + 6 * 3600, "未登录")
+        plog("claude: " + T("命令行 Claude 没登录（运行 `claude auth login`），6 小时后再看",
+                            "Claude CLI not logged in (run `claude auth login`); checking again in 6 hours"))
+        schedule(ps, CLAUDE, now + 6 * 3600, T("未登录", "not logged in"))
         return 0
     if a.dry_run:
-        plog("claude: 到时间了 → （dry-run，不发）")
+        plog("claude: " + T("到时间了 → （dry-run，不发）", "due → (dry run, not sending)"))
         return 0
     ok, info, reset = ping_claude(a.claude_model)
     if not ok:
-        plog(f"claude: 失败：{info}")
-        schedule(ps, CLAUDE, (reset or now + RETRY_LATER) + RESET_SLACK, f"失败：{info[:80]}")
+        plog("claude: " + T("失败：", "failed: ") + info)
+        schedule(ps, CLAUDE, (reset or now + RETRY_LATER) + RESET_SLACK, T("失败：", "failed: ") + info[:80])
         return 1
     if reset:
         fresh = abs(reset - (now + 5 * 3600)) < 300
-        plog(f"claude: 已发送：{info}；5小时窗口{'刚启动' if fresh else '本来就在计时'}，{fmt_ts(reset)} 重置")
-        schedule(ps, CLAUDE, reset + RESET_SLACK, "刚启动" if fresh else "窗口在计时")
+        plog("claude: " + T(f"已发送：{info}；5小时窗口{'刚启动' if fresh else '本来就在计时'}，{fmt_ts(reset)} 重置",
+                            f"sent: {info}; 5h window {'just started' if fresh else 'was already running'}, "
+                            f"resets {fmt_ts(reset)}"))
+        schedule(ps, CLAUDE, reset + RESET_SLACK, T("刚启动", "just started") if fresh else T("窗口在计时", "window running"))
     else:
-        plog(f"claude: 已发送：{info}；但没拿到重置时间，1 小时后再看")
-        schedule(ps, CLAUDE, now + 3600, "没拿到重置时间")
+        plog("claude: " + T(f"已发送：{info}；但没拿到重置时间，1 小时后再看",
+                            f"sent: {info}; but got no reset time, checking again in 1 hour"))
+        schedule(ps, CLAUDE, now + 3600, T("没拿到重置时间", "no reset time"))
     return 0
 
 
@@ -855,7 +913,8 @@ def prime_round(a, want, codex_all, auto):
         if not auto:
             for n in [n for n in codex_all if n not in codex_due] + ([CLAUDE] if CLAUDE in want and not claude_due else []):
                 e = ps.get(n, {})
-                plog(f"{n}: {e.get('note', '')}，{fmt_ts(e['next_check'])} 再看")
+                plog(f"{n}: " + T(f"{e.get('note', '')}，{fmt_ts(e['next_check'])} 再看",
+                                  f"{e.get('note', '')}; next check {fmt_ts(e['next_check'])}"))
         rc = 0
         if codex_due or claude_due:
             t0 = time.time()
@@ -866,7 +925,7 @@ def prime_round(a, want, codex_all, auto):
                     rc |= f.result()
             if not a.dry_run:
                 save_prime_state(ps)
-                plog(f"（本次检查用时 {time.time() - t0:.0f} 秒）")
+                plog(T(f"（本次检查用时 {time.time() - t0:.0f} 秒）", f"(this check took {time.time() - t0:.0f} s)"))
         return rc, ps
 
 
@@ -1036,7 +1095,7 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
     while True:
         with locked_state() as st:
             if not st["order"]:
-                sys.exit("池子是空的，先 init 再 login")
+                sys.exit(T("池子是空的，先 init 再 login", "The pool is empty: run init, then login"))
             limit = max_attempts or 3 * len(st["order"])
             now = time.time()
             seat = pick_seat(st, now, preferred)
@@ -1047,38 +1106,44 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
 
         if seat is None:
             if ready is None:
-                log("没有能用的席位（都没登录或登录失效被禁用），先 codex-pool status 看看再 login")
+                log(T("没有能用的席位（都没登录或登录失效被禁用），先 codex-pool status 看看再 login",
+                      "No usable seat (none logged in, or all disabled after login failures); "
+                      "check codex-pool status, then log in"))
                 return 1
             if not wait:
-                log(f"所有席位都在冷却，最早 {fmt_ts(ready)} 恢复（codex-pool limits 可看详情）")
+                log(T(f"所有席位都在冷却，最早 {fmt_ts(ready)} 恢复（codex-pool limits 可看详情）",
+                      f"All seats are cooling down; the first is back at {fmt_ts(ready)} (details: codex-pool limits)"))
                 return EXIT_ALL_COOLING
             wait_s = max(5, ready - time.time())
-            log(f"所有席位都在冷却，睡到 {fmt_ts(ready)}（{int(wait_s // 60)} 分钟）")
+            log(T(f"所有席位都在冷却，睡到 {fmt_ts(ready)}（{int(wait_s // 60)} 分钟）",
+                  f"All seats are cooling down; sleeping until {fmt_ts(ready)} ({int(wait_s // 60)} min)"))
             time.sleep(wait_s)
             continue
 
         attempts += 1
         if attempts > limit:
-            log(f"已经换了 {attempts - 1} 次席位还没跑完，停下")
+            log(T(f"已经换了 {attempts - 1} 次席位还没跑完，停下",
+                  f"Switched seats {attempts - 1} times and still not done; stopping"))
             return 1
 
         home = seat_home(seat)
         resuming = thread_id is not None and can_resume
         if resuming and thread_home and Path(thread_home) != home:
             if not copy_rollout(thread_home, home, thread_id):
-                log("找不到上一个席位的会话文件（是不是加了 --ephemeral？），改为从头重跑")
+                log(T("找不到上一个席位的会话文件（是不是加了 --ephemeral？），改为从头重跑",
+                      "Can't find the previous seat's session file (was --ephemeral used?); starting over"))
                 resuming = False
                 thread_id = None
 
         if resuming:
             tail = ["resume", thread_id, resume_prompt]
-            log(f"→ {seat}：resume 会话 {thread_id[:8]}…")
+            log(T(f"→ {seat}：resume 会话 {thread_id[:8]}…", f"→ {seat}: resuming session {thread_id[:8]}…"))
         elif sub:
             tail = prepare_sub(sub, home, opts)
-            log(f"→ {seat}：codex exec {sub[0]}")
+            log(T(f"→ {seat}：codex exec {sub[0]}", f"→ {seat}: codex exec {sub[0]}"))
         else:
             tail = ["--", prompt] if prompt.startswith("-") else [prompt]
-            log(f"→ {seat}：开始任务")
+            log(T(f"→ {seat}：开始任务", f"→ {seat}: starting task"))
 
         cmd = [codex, "exec", "--json", *opts, *tail]
         res = run_codex(cmd, seat_env(seat), raw, verbose, final_only)
@@ -1092,7 +1157,7 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
                 s.pop("last_error", None)
             if final_only and res["last_message"]:
                 print(res["last_message"], flush=True)
-            log(f"✓ 完成（席位 {seat}，会话 {thread_id}）")
+            log(T(f"✓ 完成（席位 {seat}，会话 {thread_id}）", f"✓ done (seat {seat}, session {thread_id})"))
             return 0
 
         msg = res["failed"] or res["last_error"] or res["stderr"] or f"exit {res['rc']}"
@@ -1111,8 +1176,10 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
                 s = st["seats"].setdefault(seat, {})
                 s["cooldown_until"] = until
                 s["last_error"] = msg[:300]
-            what = "用量上限" if kind == "limit" else "429 限流"
-            log(f"✗ {seat} 撞到{what}，冷却到 {fmt_ts(until)}{'' if reset else '（没解析到恢复时间，用默认值）'}，换下一个席位")
+            what = T("用量上限", "usage limit") if kind == "limit" else T("429 限流", "429 rate limit")
+            guess = "" if reset else T("（没解析到恢复时间，用默认值）", " (no reset time in the error, using the default)")
+            log(T(f"✗ {seat} 撞到{what}，冷却到 {fmt_ts(until)}{guess}，换下一个席位",
+                  f"✗ {seat} hit the {what}; cooling down until {fmt_ts(until)}{guess}, switching seats"))
             continue
 
         if kind == "auth":
@@ -1120,19 +1187,22 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
                 s = st["seats"].setdefault(seat, {})
                 s["disabled"] = True
                 s["last_error"] = msg[:300]
-            log(f"✗ {seat} 登录失效，已禁用。修复：codex-pool login {seat}")
+            log(T(f"✗ {seat} 登录失效，已禁用。修复：codex-pool login {seat}",
+                  f"✗ {seat} login expired, seat disabled. Fix: codex-pool login {seat}"))
             continue
 
         if resuming and not restarted:
             restarted = True
             thread_id = None
-            log(f"resume 失败（{msg[:160]}），在 {seat} 上从头重跑一次")
+            log(T(f"resume 失败（{msg[:160]}），在 {seat} 上从头重跑一次",
+                  f"resume failed ({msg[:160]}); starting over once on {seat}"))
             attempts -= 1
             continue
 
         if final_only and res["last_message"]:
             print(res["last_message"], flush=True)
-        log(f"✗ 任务失败（不是限流，不换席位）：{msg[:500]}")
+        log(T(f"✗ 任务失败（不是限流，不换席位）：{msg[:500]}",
+              f"✗ task failed (not a rate limit, not switching seats): {msg[:500]}"))
         return res["rc"] or 1
 
 
@@ -1144,7 +1214,8 @@ def cmd_run(a):
     else:
         prompt = a.prompt
     if not prompt:
-        sys.exit("需要任务内容：run \"...\" 或 run - < task.txt 或 --prompt-file")
+        sys.exit(T("需要任务内容：run \"...\" 或 run - < task.txt 或 --prompt-file",
+                   "Need a task: run \"...\", run - < task.txt, or --prompt-file"))
     return run_pool(strip_flag(a.codex_args, "--json"), prompt=prompt, raw=a.raw, wait=a.wait,
                     verbose=a.verbose, limit_cooldown=a.limit_cooldown, rate_cooldown=a.rate_cooldown,
                     max_attempts=a.max_attempts, resume_prompt=a.resume_prompt)
@@ -1240,7 +1311,8 @@ def shim_main(args):
             if piped and piped.strip():
                 prompt = f"{prompt}\n\n<stdin>\n{piped.rstrip()}\n</stdin>"
         if not prompt or not prompt.strip():
-            print("codex exec：没有任务内容（参数或 stdin 都是空的）", file=sys.stderr)
+            print(T("codex exec：没有任务内容（参数或 stdin 都是空的）",
+                    "codex exec: no task given (the arguments and stdin are both empty)"), file=sys.stderr)
             return 2
     return run_pool(opts, prompt=prompt, sub=sub, raw=raw, final_only=not raw)
 
@@ -1254,7 +1326,7 @@ def read_identity(name):
     try:
         d = json.loads(p.read_text())
     except Exception:
-        return {"error": "auth.json 读不了"}
+        return {"error": T("auth.json 读不了", "can't read auth.json")}
     if d.get("OPENAI_API_KEY") and not d.get("tokens"):
         return {"email": "(API key)", "plan": "api"}
     tok = (d.get("tokens") or {}).get("id_token") or ""
@@ -1280,11 +1352,12 @@ def cmd_init(a):
     if a.config_from:
         shutil.copy2(Path(a.config_from).expanduser(), shared_cfg)
     elif not shared_cfg.exists():
-        shared_cfg.write_text("# 所有席位共用的 codex 配置（model、sandbox 等）\n")
+        shared_cfg.write_text(T("# 所有席位共用的 codex 配置（model、sandbox 等）\n",
+                                "# Codex config shared by all seats (model, sandbox, ...)\n"))
     with locked_state() as st:
         for name in a.seats:
             if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-                sys.exit(f"席位名只能用字母数字 . _ -：{name}")
+                sys.exit(T(f"席位名只能用字母数字 . _ -：{name}", f"Seat names may only use letters, digits, . _ -: {name}"))
             home = seat_home(name)
             home.mkdir(parents=True, exist_ok=True)
             link = home / "config.toml"
@@ -1294,8 +1367,8 @@ def cmd_init(a):
                 st["order"].append(name)
             st["seats"].setdefault(name, {})
         order = list(st["order"])
-    print(f"池子在 {ROOT}，席位顺序：{' → '.join(order)}")
-    print("下一步给每个席位登录，例如：")
+    print(T(f"池子在 {ROOT}，席位顺序：{' → '.join(order)}", f"Pool at {ROOT}, seat order: {' → '.join(order)}"))
+    print(T("下一步给每个席位登录，例如：", "Next, log each seat in, e.g.:"))
     for n in a.seats:
         print(f"  python3 {sys.argv[0]} login {n}")
 
@@ -1303,17 +1376,21 @@ def cmd_init(a):
 def cmd_login(a):
     home = seat_home(a.seat)
     if not home.is_dir():
-        sys.exit(f"没有席位 {a.seat}，先 init {a.seat}")
+        sys.exit(T(f"没有席位 {a.seat}，先 init {a.seat}", f"No seat named {a.seat}; run init {a.seat} first"))
     if a.device_auth:
-        print("用设备码登录：把打印出的链接复制到【无痕窗口】，登录这个席位对应的账号。")
+        print(T("用设备码登录：把打印出的链接复制到【无痕窗口】，登录这个席位对应的账号。",
+                "Device-code login: open the printed link in a private window and sign in with this seat's account."))
     else:
-        print("会弹浏览器授权。注意浏览器里当前登录的 ChatGPT 账号就是会被绑定的账号，\n"
-              "多账号时建议把授权链接复制到无痕窗口打开，或者用 --device-auth。")
+        print(T("会弹浏览器授权。注意浏览器里当前登录的 ChatGPT 账号就是会被绑定的账号，\n"
+                "多账号时建议把授权链接复制到无痕窗口打开，或者用 --device-auth。",
+                "A browser window opens for authorization. Whichever ChatGPT account is signed in there\n"
+                "is the one this seat gets. With several accounts, open the link in a private window or use --device-auth."))
     rc = subprocess.call([codex_bin(), "login", *(["--device-auth"] if a.device_auth else [])],
                          env=seat_env(a.seat))
     ident = read_identity(a.seat)
     if ident:
-        print(f"{a.seat} 现在登录的是：{ident.get('email')}（{ident.get('plan')}）")
+        print(T(f"{a.seat} 现在登录的是：{ident.get('email')}（{ident.get('plan')}）",
+                f"{a.seat} is now logged in as {ident.get('email')} ({ident.get('plan')})"))
         with locked_state() as st:
             s = st["seats"].setdefault(a.seat, {})
             s.pop("disabled", None)
@@ -1325,24 +1402,25 @@ def cmd_status(a):
     with locked_state() as st:
         order, seats = list(st["order"]), dict(st["seats"])
     if not order:
-        print("池子是空的，先 init")
+        print(T("池子是空的，先 init", "The pool is empty: run init first"))
         return
     now = time.time()
     seen = {}
     for name in order:
         s = seats.get(name, {})
         ident = read_identity(name)
-        who = "" if not ident else f"{ident.get('email')} [{ident.get('plan')} · 空间 {ident.get('workspace') or '?'}]"
+        who = "" if not ident else f"{ident.get('email')} [{ident.get('plan')} · {T('空间', 'workspace')} {ident.get('workspace') or '?'}]"
+        ok = False
         if not ident:
-            state = "未登录（不会被调度）"
+            state = T("未登录（不会被调度）", "not logged in (skipped)")
         elif s.get("disabled"):
-            state = "禁用（需要重新 login）"
+            state = T("禁用（需要重新 login）", "disabled (log in again)")
         elif s.get("cooldown_until", 0) > now:
-            state = f"冷却到 {fmt_ts(s['cooldown_until'])}"
+            state = T(f"冷却到 {fmt_ts(s['cooldown_until'])}", f"cooling until {fmt_ts(s['cooldown_until'])}")
         else:
-            state = "可用"
-        print(f"{name:10s} {state:24s} {who}")
-        if s.get("last_error") and state != "可用":
+            state, ok = T("可用", "available"), True
+        print(f"{name:10s} {state:{24 if UI_LANG == 'zh' else 26}s} {who}")
+        if s.get("last_error") and not ok:
             print(f"{'':10s} └ {s['last_error'][:140]}")
         if a.check:
             out = subprocess.run([codex_bin(), "login", "status"], env=seat_env(name),
@@ -1352,7 +1430,9 @@ def cmd_status(a):
             seen.setdefault(ident["email"], []).append(name)
     for email, names in seen.items():
         if len(names) > 1:
-            print(f"⚠ {', '.join(names)} 登录的是同一个账号 {email}，它们共享同一份额度，等于没加席位")
+            print(T(f"⚠ {', '.join(names)} 登录的是同一个账号 {email}，它们共享同一份额度，等于没加席位",
+                    f"⚠ {', '.join(names)} are logged into the same account {email}; they share one quota, "
+                    f"so the extra seat adds nothing"))
 
 
 def cmd_reset(a):
@@ -1361,7 +1441,7 @@ def cmd_reset(a):
             s = st["seats"].setdefault(name, {})
             for k in ("cooldown_until", "disabled", "last_error"):
                 s.pop(k, None)
-    print("已清除")
+    print(T("已清除", "Cleared"))
 
 
 def cmd_strategy(a):
@@ -1369,63 +1449,105 @@ def cmd_strategy(a):
         if a.mode:
             st["strategy"] = a.mode
         cur = st.get("strategy", "balance")
-    print({"balance": "balance：按额度平衡（每周剩余 ÷ 离重置时间，越大越先用）",
-           "order": "order：按 init 的顺序，永远先用第一个可用的"}[cur])
+    print({"balance": T("balance：按额度平衡（每周剩余 ÷ 离重置时间，越大越先用）",
+                        "balance: quota-balanced (weekly % left ÷ hours to the reset, highest first)"),
+           "order": T("order：按 init 的顺序，永远先用第一个可用的",
+                      "order: init order, always the first available seat")}[cur])
+
+
+def cmd_lang(a):
+    global UI_LANG
+    with locked_state() as st:
+        if a.mode == "auto":
+            st.pop("lang", None)
+        elif a.mode:
+            st["lang"] = a.mode
+        pinned = st.get("lang")
+    UI_LANG = detect_lang()
+    name = T("中文", "English")
+    if _lang_code(os.environ.get("CODEX_POOL_LANG")):
+        print(T(f"输出语言：{name}（由环境变量 CODEX_POOL_LANG 决定）",
+                f"Output language: {name} (set by the CODEX_POOL_LANG environment variable)"))
+    elif pinned:
+        print(T(f"输出语言：{name}（已固定；codex-pool lang auto 改回跟随系统）",
+                f"Output language: {name} (pinned; `codex-pool lang auto` follows the system again)"))
+    else:
+        print(T(f"输出语言：跟随系统，现在是{name}（codex-pool lang zh / en 可以固定）",
+                f"Output language: follows the system, currently {name} (pin it with `codex-pool lang zh` / `en`)"))
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="把多个 Codex 席位缝成一个池子")
+    ap = argparse.ArgumentParser(description=T("把多个 Codex 席位缝成一个池子", "Stitch several Codex seats into one pool"))
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("init", help="创建席位（顺序就是优先级）")
+    p = sub.add_parser("init", help=T("创建席位（顺序就是优先级）", "create seats (order = priority)"))
     p.add_argument("seats", nargs="+")
-    p.add_argument("--config-from", help="拿这个 config.toml 当所有席位的共用配置")
+    p.add_argument("--config-from", help=T("拿这个 config.toml 当所有席位的共用配置",
+                                           "use this config.toml as the config shared by all seats"))
     p.set_defaults(fn=cmd_init)
 
-    p = sub.add_parser("login", help="给一个席位登录")
+    p = sub.add_parser("login", help=T("给一个席位登录", "log a seat in"))
     p.add_argument("seat")
-    p.add_argument("--device-auth", action="store_true", help="设备码登录，适合多账号/远程机器")
+    p.add_argument("--device-auth", action="store_true", help=T("设备码登录，适合多账号/远程机器",
+                                                                "device-code login (handy for many accounts / remote machines)"))
     p.set_defaults(fn=cmd_login)
 
-    p = sub.add_parser("status", help="查看席位状态")
-    p.add_argument("--check", action="store_true", help="顺便跑 codex login status 校验")
+    p = sub.add_parser("status", help=T("查看席位状态", "show seat status"))
+    p.add_argument("--check", action="store_true", help=T("顺便跑 codex login status 校验",
+                                                          "also verify with codex login status"))
     p.set_defaults(fn=cmd_status)
 
-    p = sub.add_parser("limits", help="向后端查询每个席位的真实用量，并据此校正冷却")
+    p = sub.add_parser("limits", help=T("向后端查询每个席位的真实用量，并据此校正冷却",
+                                        "read each seat's real usage from the backend and fix up cooldowns"))
     p.add_argument("seats", nargs="*")
-    p.add_argument("--no-sync", action="store_true", help="只看，不改冷却状态")
+    p.add_argument("--no-sync", action="store_true", help=T("只看，不改冷却状态", "just show; don't touch cooldowns"))
     p.set_defaults(fn=cmd_limits)
 
-    p = sub.add_parser("prime", help="给 5 小时窗口还没开始计时的席位发一个极小任务，让它开始倒计时")
+    p = sub.add_parser("prime", help=T("给 5 小时窗口还没开始计时的席位发一个极小任务，让它开始倒计时",
+                                       "start idle 5-hour windows with a tiny request"))
     p.add_argument("seats", nargs="*")
-    p.add_argument("--force", action="store_true", help="窗口已在计时也照样发（用来测一次花多少）")
-    p.add_argument("--dry-run", action="store_true", help="只判断，不发任务")
-    p.add_argument("--effort", default="low", help="推理强度（默认 low）")
-    p.add_argument("--model", help="Codex 用的模型（默认用配置里的）")
+    p.add_argument("--force", action="store_true", help=T("窗口已在计时也照样发（用来测一次花多少）",
+                                                          "send even if the window is already running (to measure the cost)"))
+    p.add_argument("--dry-run", action="store_true", help=T("只判断，不发任务", "decide only; don't send anything"))
+    p.add_argument("--effort", default="low", help=T("推理强度（默认 low）", "reasoning effort (default: low)"))
+    p.add_argument("--model", help=T("Codex 用的模型（默认用配置里的）", "Codex model (default: from your config)"))
     p.add_argument("--auto", action="store_true",
-                   help="定时任务用：夜间静默时段不跑，已知还在计时的目标不联网直接跳过")
-    p.add_argument("--quiet-hours", default="22-6", help="--auto 时的静默时段（默认 22-6，写 none 关掉）")
-    p.add_argument("--no-claude", action="store_true", help="不管命令行 Claude")
-    p.add_argument("--claude-model", default="haiku", help="ping Claude 用的模型（默认 haiku）")
+                   help=T("定时任务用：夜间静默时段不跑，已知还在计时的目标不联网直接跳过",
+                          "for the scheduled job: nothing during quiet hours; targets known to be running "
+                          "are skipped without touching the network"))
+    p.add_argument("--quiet-hours", default="22-6", help=T("--auto 时的静默时段（默认 22-6，写 none 关掉）",
+                                                           "quiet hours for --auto (default 22-6; none to disable)"))
+    p.add_argument("--no-claude", action="store_true", help=T("不管命令行 Claude", "leave the Claude CLI alone"))
+    p.add_argument("--claude-model", default="haiku", help=T("ping Claude 用的模型（默认 haiku）",
+                                                             "model for pinging Claude (default: haiku)"))
     p.set_defaults(fn=cmd_prime)
 
-    p = sub.add_parser("strategy", help="查看 / 设置选席位的规则")
+    p = sub.add_parser("strategy", help=T("查看 / 设置选席位的规则", "show / set the seat selection rule"))
     p.add_argument("mode", nargs="?", choices=["balance", "order"])
     p.set_defaults(fn=cmd_strategy)
 
-    p = sub.add_parser("reset", help="清除冷却/禁用")
+    p = sub.add_parser("lang", help=T("查看 / 设置输出语言（默认跟随系统）", "show / set the output language (default: follow the system)"))
+    p.add_argument("mode", nargs="?", choices=["auto", "zh", "en"])
+    p.set_defaults(fn=cmd_lang)
+
+    p = sub.add_parser("reset", help=T("清除冷却/禁用", "clear cooldown / disabled flags"))
     p.add_argument("seats", nargs="*")
     p.set_defaults(fn=cmd_reset)
 
-    p = sub.add_parser("run", help="跑任务；-- 后面的参数原样交给 codex exec")
-    p.add_argument("prompt", nargs="?", help="任务内容；写 - 表示从 stdin 读")
+    p = sub.add_parser("run", help=T("跑任务；-- 后面的参数原样交给 codex exec",
+                                     "run a task; anything after -- goes to codex exec as-is"))
+    p.add_argument("prompt", nargs="?", help=T("任务内容；写 - 表示从 stdin 读", "the task; - reads it from stdin"))
     p.add_argument("--prompt-file")
-    p.add_argument("--wait", action="store_true", help="全部冷却时睡到最早恢复的席位，而不是退出")
-    p.add_argument("--raw", action="store_true", help="把 codex 的 JSONL 事件原样输出到 stdout")
-    p.add_argument("--verbose", action="store_true", help="显示 codex 的 stderr 日志")
-    p.add_argument("--limit-cooldown", type=int, default=3600, help="用量上限且解析不到恢复时间时的冷却秒数")
-    p.add_argument("--rate-cooldown", type=int, default=120, help="429 限流的冷却秒数")
-    p.add_argument("--max-attempts", type=int, default=0, help="最多尝试几次（默认 3×席位数）")
+    p.add_argument("--wait", action="store_true", help=T("全部冷却时睡到最早恢复的席位，而不是退出",
+                                                         "when every seat is cooling, wait for the first one instead of exiting"))
+    p.add_argument("--raw", action="store_true", help=T("把 codex 的 JSONL 事件原样输出到 stdout",
+                                                        "print codex's raw JSONL events to stdout"))
+    p.add_argument("--verbose", action="store_true", help=T("显示 codex 的 stderr 日志", "show codex's stderr log"))
+    p.add_argument("--limit-cooldown", type=int, default=3600, help=T("用量上限且解析不到恢复时间时的冷却秒数",
+                                                                      "cooldown (s) after a usage limit with no reset time"))
+    p.add_argument("--rate-cooldown", type=int, default=120, help=T("429 限流的冷却秒数", "cooldown (s) after a 429"))
+    p.add_argument("--max-attempts", type=int, default=0, help=T("最多尝试几次（默认 3×席位数）",
+                                                                 "max attempts (default: 3 × number of seats)"))
     p.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT)
     p.set_defaults(fn=cmd_run)
 

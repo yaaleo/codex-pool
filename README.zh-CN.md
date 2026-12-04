@@ -86,6 +86,8 @@ sudo sh wake/install.sh              # 合盖时也在 6:00 / 12:00 / 17:00 准�
 codex-pool prime --dry-run           # 看看现在的计划
 ```
 
+> 🌐 输出语言跟随系统（中文或英文）。想固定的话：`codex-pool lang zh`，或者设环境变量 `CODEX_POOL_LANG`。
+
 ## 📟 命令一览
 
 | 命令 | 作用 |
@@ -97,6 +99,7 @@ codex-pool prime --dry-run           # 看看现在的计划
 | `codex-pool run "任务" [-- codex exec 参数]` | 不装 shim 时直接跑任务 |
 | `codex-pool prime [seat…\|claude] [--dry-run]` | 提前开始倒计时 |
 | `codex-pool strategy [balance\|order]` | 选席位的规则：按额度平衡（默认）/ 按顺序 |
+| `codex-pool lang [auto\|zh\|en]` | 输出语言：跟随系统（默认），或固定中文 / 英文 |
 | `codex-pool reset [seat…]` | 清除冷却 / 禁用标记 |
 
 退出码 `75` 表示所有席位都在冷却。这时运行 `codex-pool limits`，能看到最早哪个席位、几点恢复。
@@ -150,6 +153,7 @@ codex-pool prime --dry-run           # 看看现在的计划
 | v0.12 | 刷新后十几秒内就处理；只在联网那几秒阻止睡眠 |
 | v0.13 | 按额度平衡选席位 |
 | v1.0 | 打包：README、一键安装 / 卸载、launchd 模板、合盖唤醒 |
+| v1.1 | 中英双语输出：跟随系统语言，`codex-pool lang` 可以固定 |
 
 ## ❓ 常见问题
 
