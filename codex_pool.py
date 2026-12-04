@@ -1,31 +1,29 @@
 #!/usr/bin/env python3
-"""codex-pool: stitch several Codex seats (each with its own CODEX_HOME) into one pool.
+"""codex-pool: stitch several Codex and Claude Code accounts ("seats") into one pool.
 
-  python3 codex_pool.py init seat1 seat2 seat3        create seats
-  python3 codex_pool.py login seat1 [--device-auth]   log a seat in
-  python3 codex_pool.py status [--check]              accounts / cooldowns / disabled seats
-  python3 codex_pool.py limits                        read real usage from the backend, fix up cooldowns
-  python3 codex_pool.py run "task" [-- codex exec args]  run a task, switching seats on usage limits
-  python3 codex_pool.py prime [seat...|claude] [--dry-run]
-                                                     start idle 5-hour windows with a tiny request
-                                                     (Codex: free quota query first; Claude: from the last known reset)
-  python3 codex_pool.py reset [seat...]               clear cooldown / disabled flags
-  python3 codex_pool.py strategy [balance|order]      seat selection rule (default: balance)
-  python3 codex_pool.py lang [auto|zh|en]             output language (default: follow the system)
-  python3 codex_pool.py shim <codex args>             stand in for codex: exec / review go through the pool,
-                                                     everything else passes through untouched
-                                                     (~/.local/bin/codex calls this; CODEX_POOL_BYPASS=1 bypasses it)
+Every feature is optional, use only what you need:
+  pool    tasks go to the seat with the most quota to spare and move to the next seat when one hits
+          a limit (codex exec / review through the codex shim; claude -p through the claude shim)
+  prime   start idle 5-hour windows early with a one-line request (scheduled: install.sh --prime)
+  limits  every seat's quota at a glance
 
-Scheduling (balance, the default): among seats that aren't cooling down, prefer the highest
-"weekly % left / hours until the weekly reset", so quota that would expire unused goes first and
-the seats drain together. Seats nearly out of their 5-hour window go last; resume prefers the seat
-that owns the session (warm cache). Quota is re-read at most every 10 minutes (the query is free).
-(order: always the first available seat, in init order.)
-Usage limit / 429 -> that seat cools down and the task resumes on the next seat;
-401 / expired login -> the seat is disabled until you log in again.
+  codex-pool add NAME [--claude] [--home PATH|default] [--no-pool] [--no-prime]
+  codex-pool init seat1 seat2 ...                      shortcut: add several Codex seats
+  codex-pool login NAME | remove NAME | status | limits
+  codex-pool run [--claude] "task" [-- extra args]     run one task on the pool
+  codex-pool claude [claude args]                      Claude Code on the Claude seat with the most quota
+  codex-pool prime [NAME...] [--dry-run]               start idle 5-hour windows
+  codex-pool strategy [balance|order] | lang [auto|zh|en] | reset [NAME...]
+  codex-pool shim ... / claude-shim ...                what ~/.local/bin/codex and ~/.local/bin/claude call
 
-Environment: CODEX_POOL_ROOT (default ~/.codex-pool), CODEX_BIN (path to the real codex),
-CODEX_POOL_LANG (zh / en, overrides `lang`).
+Scheduling (balance, the default): among seats of the right kind that aren't cooling down, prefer the
+highest "weekly % left / hours until the weekly reset", so quota that would expire unused goes first and
+the seats drain together. Seats nearly out of their 5-hour window go last; resume prefers the seat that
+owns the session. Usage limit / 429 -> that seat cools down and the task resumes on the next seat (the
+session file is copied over); 401 / expired login -> the seat is disabled until you log in again.
+
+Environment: CODEX_POOL_ROOT (default ~/.codex-pool), CODEX_BIN / CLAUDE_BIN (the real CLIs),
+CODEX_POOL_LANG (zh / en), CODEX_POOL_BYPASS=1 (the shims pass everything straight through).
 """
 import argparse
 import base64
@@ -84,6 +82,9 @@ def T(zh, en):
     """按当前输出语言挑一句。"""
     return zh if UI_LANG == "zh" else en
 
+
+CODEX, CLAUDE = "codex", "claude"  # 两种席位
+STATE_VERSION = 2
 EXIT_ALL_COOLING = 75  # EX_TEMPFAIL：所有席位都在冷却
 MIN_COOLDOWN = 60
 RESET_MARGIN = 30
@@ -102,6 +103,9 @@ AUTH_RE = re.compile(
     r"\b401\b|unauthorized|refresh.?token|log ?in again|sign in again|not logged in|re-?authenticat|token (has )?expired",
     re.I,
 )
+# Claude Code 撞线时的说法：You've hit your 5-hour limit · resets 2pm (America/Chicago) / Claude AI usage limit reached|<epoch>
+CLAUDE_LIMIT_RE = re.compile(r"hit your .{0,20}limit|usage limit|limit reached|usage_limit_reached|out of extra usage", re.I)
+CLAUDE_AUTH_RE = re.compile(r"invalid api key|run /login|oauth token|authentication_error|\b401\b|not logged in", re.I)
 
 
 def log(msg):
@@ -113,12 +117,13 @@ def fmt_ts(ts):
 
 
 SHIM_MARKER = b"codex-pool-shim"
+CLAUDE_SHIM_MARKER = b"codex-pool-claude-shim"
 
 
-def _is_shim(path):
+def _is_shim(path, marker=SHIM_MARKER):
     try:
         with open(path, "rb") as f:
-            return SHIM_MARKER in f.read(4096)
+            return marker in f.read(4096)
     except OSError:
         return False
 
@@ -140,11 +145,49 @@ def codex_bin():
     return b
 
 
+# ---------------- 席位：Codex 或 Claude，各用自己的配置目录（CODEX_HOME / CLAUDE_CONFIG_DIR） ----------------
+
+_CFG = None  # 席位名 -> {"provider", "home"}；每次进出 locked_state() 都会同步一次
+
+
+def _sync_cfg(st):
+    global _CFG
+    # 整体换一个新字典：预热时几个线程同时在读，不能让它们看到清空了一半的
+    _CFG = {n: {"provider": s.get("provider", CODEX), "home": s.get("home")}
+            for n, s in (st.get("seats") or {}).items()}
+
+
+def seat_cfg(name):
+    if _CFG is None:
+        with contextlib.suppress(Exception):
+            _sync_cfg(json.loads(STATE_FILE.read_text()))
+    return (_CFG or {}).get(name) or {"provider": CODEX, "home": None}
+
+
+def provider(name):
+    return seat_cfg(name)["provider"]
+
+
+def is_default_home(name):
+    return seat_cfg(name).get("home") == "default"
+
+
 def seat_home(name):
-    return SEATS_DIR / name
+    """席位的配置目录。home 是 "default" 时就是你平时的登录（~/.codex 或 ~/.claude）。"""
+    h = seat_cfg(name).get("home")
+    if h == "default":
+        return Path.home() / (".claude" if provider(name) == CLAUDE else ".codex")
+    return Path(h).expanduser() if h else SEATS_DIR / name
 
 
 def seat_env(name):
+    if provider(name) == CLAUDE:
+        env = claude_env()
+        if is_default_home(name):
+            env.pop("CLAUDE_CONFIG_DIR", None)
+        else:
+            env["CLAUDE_CONFIG_DIR"] = str(seat_home(name))
+        return env
     env = os.environ.copy()
     env["CODEX_HOME"] = str(seat_home(name))
     # 环境里的 API key 会盖过席位自己的 ChatGPT 登录，去掉
@@ -153,7 +196,40 @@ def seat_env(name):
     return env
 
 
+def seat_names(st, kind=None, flag=None):
+    """按添加顺序列出席位；kind 只要 codex / claude，flag 只要 pool / prime 开着的（默认都开）。"""
+    out = []
+    for n in st["order"]:
+        s = st["seats"].get(n, {})
+        if (kind is None or s.get("provider", CODEX) == kind) and (flag is None or s.get(flag, True)):
+            out.append(n)
+    return out
+
+
+def claude_account(name):
+    """Claude 席位登录的账号（.claude.json 里的 oauthAccount），没登录返回 None。不用起进程，很快。"""
+    f = Path.home() / ".claude.json" if is_default_home(name) else seat_home(name) / ".claude.json"
+    with contextlib.suppress(Exception):
+        return json.loads(f.read_text()).get("oauthAccount") or None
+    return None
+
+
 # ---------------- 状态文件（带文件锁，可多个任务并发跑） ----------------
+
+def migrate(st):
+    """1.x 的状态文件升级到 2.0：原来的席位都是 Codex；1.x 默认也会预热命令行 Claude（你平时的登录），
+    所以把它加成一个叫 claude 的席位，行为不变。"""
+    if st.get("version") == STATE_VERSION:
+        return
+    for n in st["order"]:
+        st["seats"].setdefault(n, {}).setdefault("provider", CODEX)
+    if st["order"] and "claude" not in st["seats"]:
+        with contextlib.suppress(Exception):
+            if json.loads((Path.home() / ".claude.json").read_text()).get("oauthAccount"):
+                st["seats"]["claude"] = {"provider": CLAUDE, "home": "default"}
+                st["order"].append("claude")
+    st["version"] = STATE_VERSION
+
 
 @contextlib.contextmanager
 def locked_state():
@@ -166,13 +242,28 @@ def locked_state():
             st = {}
         st.setdefault("order", [])
         st.setdefault("seats", {})
+        migrate(st)
+        _sync_cfg(st)
         yield st
+        _sync_cfg(st)
         tmp = STATE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(st, indent=2, ensure_ascii=False))
         os.replace(tmp, STATE_FILE)
 
 
+def pool_has(kind):
+    """池子里有没有这种进池子的席位。只读、不加锁（状态文件是整体替换写入的），shim 每次调用都要看，越轻越好。"""
+    with contextlib.suppress(Exception):
+        st = json.loads(STATE_FILE.read_text())
+        seats = st.get("seats") or {}
+        return any((seats.get(n) or {}).get("provider", CODEX) == kind and (seats.get(n) or {}).get("pool", True)
+                   for n in st.get("order", []))
+    return False
+
+
 def logged_in(name):
+    if provider(name) == CLAUDE:
+        return claude_account(name) is not None
     return (seat_home(name) / "auth.json").exists()
 
 
@@ -214,8 +305,16 @@ def seat_low(st, name, now):
     return (h_left is not None and h_left < LOW_5H) or (w_left is not None and w_left < LOW_WEEK)
 
 
-def pick_seat(st, now, preferred=None):
-    ready = [n for n in st["order"] if usable(st, n) and st["seats"].get(n, {}).get("cooldown_until", 0) <= now]
+LAST_KEY = {CODEX: "last_seat", CLAUDE: "last_claude_seat"}
+
+
+def ready_seats(st, now, kind=CODEX):
+    return [n for n in seat_names(st, kind, "pool")
+            if usable(st, n) and st["seats"].get(n, {}).get("cooldown_until", 0) <= now]
+
+
+def pick_seat(st, now, preferred=None, kind=CODEX):
+    ready = ready_seats(st, now, kind)
     if not ready:
         return None
     if preferred in ready and not seat_low(st, preferred, now):
@@ -223,8 +322,8 @@ def pick_seat(st, now, preferred=None):
     if st.get("strategy", "balance") == "order":
         return ready[0]
     scores = {n: seat_score(st, n, now) for n in ready}
-    best = max(ready, key=lambda n: scores[n])  # 分数一样时按 init 顺序
-    last = st.get("last_seat")
+    best = max(ready, key=lambda n: scores[n])  # 分数一样时按添加顺序
+    last = st.get(LAST_KEY[kind])
     if last in ready and last != best and scores[last] >= STICKY * scores[best]:
         return last
     return best
@@ -255,12 +354,32 @@ def remember_limits(results):
                 s["limits"] = limits_summary(res)
 
 
+def claude_limits_summary(windows):
+    """Claude 的 rate_limit_event（unifiedWindows）换成和 Codex 一样的快照格式。utilization 是 0~1。"""
+    def left(w):
+        u = w.get("utilization")
+        return None if not isinstance(u, (int, float)) else max(0, round(100 - u * 100))
+
+    fh, sd = windows.get("five_hour") or {}, windows.get("seven_day") or {}
+    return {"at": int(time.time()), "h_left": left(fh), "h_reset": _epoch(fh.get("resetsAt")),
+            "w_left": left(sd), "w_reset": _epoch(sd.get("resetsAt"))}
+
+
+def remember_claude_limits(name, windows):
+    if not windows:
+        return
+    snap = claude_limits_summary(windows)
+    with locked_state() as st:
+        st["seats"].setdefault(name, {})["limits"] = snap
+
+
 def refresh_limits_if_stale():
+    """只刷 Codex 席位：查询免费。Claude 没有免费的查询接口，靠预热和跑任务时顺带拿到的数据。"""
     with locked_state() as st:
         if st.get("strategy", "balance") != "balance":
             return
         now = time.time()
-        stale = [n for n in st["order"] if usable(st, n) and now - max(
+        stale = [n for n in seat_names(st, CODEX, "pool") if usable(st, n) and now - max(
             (st["seats"].get(n, {}).get("limits") or {}).get("at", 0),
             st["seats"].get(n, {}).get("limits_tried", 0)) > LIMITS_TTL]
     if not stale:
@@ -275,8 +394,8 @@ def refresh_limits_if_stale():
     remember_limits(results)
 
 
-def earliest_ready(st):
-    ts = [st["seats"].get(n, {}).get("cooldown_until", 0) for n in st["order"] if usable(st, n)]
+def earliest_ready(st, kind=CODEX):
+    ts = [st["seats"].get(n, {}).get("cooldown_until", 0) for n in seat_names(st, kind, "pool") if usable(st, n)]
     return min(ts) if ts else None
 
 
@@ -376,7 +495,11 @@ def copy_rollout(src_home, dst_home, thread_id):
 
 
 def all_seat_names():
-    return sorted(p.name for p in SEATS_DIR.iterdir() if p.is_dir()) if SEATS_DIR.is_dir() else []
+    """所有 Codex 席位（找会话文件用）。"""
+    with contextlib.suppress(Exception):
+        st = json.loads(STATE_FILE.read_text())
+        return [n for n in st.get("order", []) if (st.get("seats", {}).get(n) or {}).get("provider", CODEX) == CODEX]
+    return []
 
 
 def ensure_rollout(thread_id, home):
@@ -505,34 +628,62 @@ def fmt_credits(c):
     return str(c.get("balance") or 0) if c.get("hasCredits") else "0"
 
 
+def fmt_left(left, reset):
+    pct = "?" if left is None else f"{left}%"
+    return T(f"剩 {pct}", f"{pct} left") + (T(f"，{fmt_ts(reset)} 重置", f", resets {fmt_ts(reset)}") if reset else "")
+
+
+def claude_view(st, name, now):
+    """Claude 席位记下的额度快照（过了重置时间的窗口当作满的）：(5h剩, 5h重置, 周剩, 周重置, 记录时间) 或 None。"""
+    lim = st["seats"].get(name, {}).get("limits")
+    if not lim:
+        return None
+    h_left, h_reset, w_left, w_reset = lim.get("h_left"), lim.get("h_reset"), lim.get("w_left"), lim.get("w_reset")
+    if h_reset and h_reset <= now:
+        h_left, h_reset = 100, None
+    if w_reset and w_reset <= now:
+        w_left, w_reset = 100, None
+    return h_left, h_reset, w_left, w_reset, lim.get("at")
+
+
 def cmd_limits(a):
     with locked_state() as st:
         names = a.seats or list(st["order"])
+        unknown = [n for n in names if n not in st["seats"]]
+        kinds = {n: st["seats"].get(n, {}).get("provider", CODEX) for n in names}
+    if unknown:
+        sys.exit(T(f"没有这些席位：{', '.join(unknown)}", f"No such seats: {', '.join(unknown)}"))
+    codex_names = [n for n in names if kinds[n] == CODEX]
+    claude_names = [n for n in names if kinds[n] == CLAUDE]
     results = {}
     threads = [threading.Thread(target=lambda n=n: results.__setitem__(n, read_rate_limits(n)))
-               for n in names if logged_in(n)]
+               for n in codex_names if logged_in(n)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
     remember_limits(results)
+    for n in claude_names:
+        if logged_in(n):
+            scan_claude_transcripts(n)  # 交互式会话里撞线的记录也算上
 
+    nw = max([8] + [len(n) for n in names])
+    ww = 22 if UI_LANG == "zh" else 30
     now = time.time()
     with locked_state() as st:
-        for name in names:
+        for name in codex_names:
             if not logged_in(name):
-                print(f"{name:8s} {T('未登录', 'not logged in')}")
+                print(f"{name:{nw}s} {T('未登录', 'not logged in')}")
                 continue
             res = results.get(name)
             if not res:
-                print(f"{name:8s} {T('查询失败（网络或登录问题）', 'query failed (network or login problem)')}")
+                print(f"{name:{nw}s} {T('查询失败（网络或登录问题）', 'query failed (network or login problem)')}")
                 continue
             snap = res.get("rateLimits") or {}
             can_use, reset = limits_verdict(res)
             hit = snap.get('rateLimitReachedType') or '?'
             verdict = T("可用", "available") if can_use else T(f"已撞上限（{hit}）", f"limit reached ({hit})")
-            ww = 22 if UI_LANG == "zh" else 28
-            print(f"{name:8s} {T('5小时', '5h')} {fmt_window(snap.get('primary')):{ww}s} "
+            print(f"{name:{nw}s} {T('5小时', '5h')} {fmt_window(snap.get('primary')):{ww}s} "
                   f"{T('每周', 'week')} {fmt_window(snap.get('secondary')):{ww}s} "
                   f"{T('空间额度', 'credits')} {fmt_credits(snap.get('credits')):4s} → {verdict}")
             if a.no_sync:
@@ -541,22 +692,45 @@ def cmd_limits(a):
             if can_use is False and reset:
                 s["cooldown_until"] = reset + RESET_MARGIN
                 s["last_error"] = f"rateLimits: {snap.get('rateLimitReachedType')}"
-                print(f"{'':8s} └ {T('冷却设为到', 'cooling down until')} {fmt_ts(s['cooldown_until'])}")
+                print(f"{'':{nw}s} └ {T('冷却设为到', 'cooling down until')} {fmt_ts(s['cooldown_until'])}")
             elif can_use and s.get("cooldown_until", 0) > now:
                 s.pop("cooldown_until", None)
                 s.pop("last_error", None)
-                print(f"{'':8s} └ {T('后端显示可用，已解除冷却', 'backend says available, cooldown cleared')}")
+                print(f"{'':{nw}s} └ {T('后端显示可用，已解除冷却', 'backend says available, cooldown cleared')}")
+        for name in claude_names:
+            if not logged_in(name):
+                print(f"{name:{nw}s} {T('未登录', 'not logged in')}")
+                continue
+            s = st["seats"].get(name, {})
+            cool = s.get("cooldown_until", 0) > now
+            verdict = T(f"冷却到 {fmt_ts(s.get('cooldown_until', 0))}", f"cooling until {fmt_ts(s.get('cooldown_until', 0))}") \
+                if cool else T("可用", "available")
+            v = claude_view(st, name, now)
+            if not v:
+                print(f"{name:{nw}s} " + T("还没有额度数据（Claude 没有免费的查询接口，预热或跑过任务后就有）",
+                                           "no quota data yet (Claude has no free quota query; it shows up after a "
+                                           "prime or a task)") + f" → {verdict}")
+                continue
+            h_left, h_reset, w_left, w_reset, at = v
+            print(f"{name:{nw}s} {T('5小时', '5h')} {fmt_left(h_left, h_reset):{ww}s} "
+                  f"{T('每周', 'week')} {fmt_left(w_left, w_reset):{ww}s} "
+                  + T(f"（{fmt_ts(at or now)} 的数据）", f"(as of {fmt_ts(at or now)})") + f" → {verdict}")
     with locked_state() as st:
         now = time.time()
         strat = st.get("strategy", "balance")
-        ready = [n for n in st["order"] if usable(st, n) and st["seats"].get(n, {}).get("cooldown_until", 0) <= now]
-        if strat == "balance" and ready:
-            print(T("优先级（每周剩余% ÷ 离每周重置的小时数，越大越先用）：",
-                    "Priority (weekly % left ÷ hours to the weekly reset, highest first): ") +
-                  "  ".join(f"{n} {seat_score(st, n, now):.2f}" for n in sorted(ready, key=lambda n: -seat_score(st, n, now))))
-        nxt = pick_seat(st, now)
-        print(T(f"新任务会先用：{nxt or '（没有可用席位）'}", f"Next task goes to: {nxt or '(no seat available)'}")
-              + ("" if strat == "balance" else T("（order 规则：按顺序）", " (order rule: in sequence)")))
+        for kind, label in ((CODEX, "Codex"), (CLAUDE, "Claude")):
+            if not any(kinds.get(n) == kind for n in names) or not seat_names(st, kind, "pool"):
+                continue
+            ready = ready_seats(st, now, kind)
+            if strat == "balance" and len(ready) > 1:
+                print(T(f"{label} 优先级（每周剩余% ÷ 离每周重置的小时数，越大越先用）：",
+                        f"{label} priority (weekly % left ÷ hours to the weekly reset, highest first): ") +
+                      "  ".join(f"{n} {seat_score(st, n, now):.2f}"
+                                for n in sorted(ready, key=lambda n: -seat_score(st, n, now))))
+            nxt = pick_seat(st, now, kind=kind)
+            print(T(f"新的 {label} 任务会先用：{nxt or '（没有可用席位）'}",
+                    f"Next {label} task goes to: {nxt or '(no seat available)'}")
+                  + ("" if strat == "balance" else T("（order 规则：按顺序）", " (order rule: in sequence)")))
 
 
 # ---------------- prime：给还没开始计时的 5 小时窗口发一个极小任务，让它开始倒计时 ----------------
@@ -642,8 +816,7 @@ def prime_seat(name, effort, model=None, tries=2, gap=20):
     return False, why[:300]
 
 
-PRIME_STATE = ROOT / "prime_state.json"  # 每个目标下次什么时候再看：{"seat1": {"next_check": epoch, "note": "..."}}
-CLAUDE = "claude"  # 命令行 Claude 当成一个特殊目标
+PRIME_STATE = ROOT / "prime_state.json"  # 每个席位下次什么时候再看：{"seat1": {"next_check": epoch, "note": "..."}}
 RETRY_LATER = 1800  # 查不到 / 发送失败：半小时后再试
 RESET_SLACK = 10  # 重置时间过后多等几秒再去看
 LOOKAHEAD = 540  # 定时检查每 10 分钟一次：下一次检查之前（留 1 分钟余量）会到期的，就等到那一刻再处理，
@@ -679,16 +852,30 @@ def in_quiet_hours(spec, now_dt):
 # ---- 命令行 Claude ----
 
 def claude_bin():
+    """真正的 claude（跳过我们自己的 claude shim）。"""
     b = os.environ.get("CLAUDE_BIN")
     if b:
         return b
-    for c in (shutil.which("claude"), str(Path.home() / ".local/bin/claude")):
-        if c and os.access(c, os.X_OK):
+    for d in os.environ.get("PATH", "").split(os.pathsep) + [str(Path.home() / ".local/bin")]:
+        c = os.path.join(d, "claude")
+        if os.path.isfile(c) and os.access(c, os.X_OK) and not _is_shim(c, CLAUDE_SHIM_MARKER):
             return c
-    base = Path.home() / "Library/Application Support/Claude/claude-code"  # Claude App 自带的那份
+    base = APP_CLAUDE_BASE  # Claude App 自带的那份
     found = sorted(base.glob("*/*/claude.app/Contents/MacOS/claude"),
                    key=lambda p: [int(x) if x.isdigit() else 0 for x in p.relative_to(base).parts[0].split(".")])
     return str(found[-1]) if found else None
+
+
+APP_CLAUDE_BASE = Path.home() / "Library/Application Support/Claude/claude-code"
+
+
+def interactive_env(env, real):
+    """交互式启动 / 原样转交时用：Claude App 自带的那份由 App 负责更新，别让它自己更新；其他装法照常自动更新。"""
+    if str(real).startswith(str(APP_CLAUDE_BASE)):
+        env["DISABLE_AUTOUPDATER"] = "1"
+    elif "DISABLE_AUTOUPDATER" not in os.environ:
+        env.pop("DISABLE_AUTOUPDATER", None)
+    return env
 
 
 def claude_env():
@@ -701,16 +888,17 @@ def claude_env():
     return env
 
 
-def claude_logged_in():
+def claude_auth_status(name):
+    """claude auth status 的结果（dict），给 status --check 用。"""
     b = claude_bin()
     if not b:
-        return False
+        return None
     try:
-        p = subprocess.run([b, "auth", "status"], env=claude_env(), stdin=subprocess.DEVNULL,
+        p = subprocess.run([b, "auth", "status"], env=seat_env(name), stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=30)
-        return bool(json.loads(p.stdout).get("loggedIn"))
+        return json.loads(p.stdout)
     except Exception:
-        return False
+        return None
 
 
 def _epoch(v):
@@ -723,19 +911,20 @@ def _epoch(v):
     return None
 
 
-def ping_claude(model):
-    """发一句极短的话（换掉默认系统提示、不带工具）。返回 (成功?, 说明, 5小时窗口重置时间 or None)。"""
+def ping_claude(name, model):
+    """在这个 Claude 席位上发一句极短的话（换掉默认系统提示、不带工具）。
+    返回 (成功?, 说明, 5小时窗口重置时间 or None, 各窗口用量)。"""
     workdir = ROOT / "prime-workdir"
     workdir.mkdir(parents=True, exist_ok=True)
     cmd = [claude_bin(), "-p", "--output-format", "stream-json", "--verbose", "--model", model,
            "--system-prompt", "Reply with exactly: OK", "--tools", "", "--no-session-persistence",
            "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "OK?"]
     try:
-        p = subprocess.run(cmd, env=claude_env(), cwd=workdir, stdin=subprocess.DEVNULL, capture_output=True,
+        p = subprocess.run(cmd, env=seat_env(name), cwd=workdir, stdin=subprocess.DEVNULL, capture_output=True,
                            text=True, timeout=120)
         out, err, rc = p.stdout, p.stderr, p.returncode
     except subprocess.TimeoutExpired:
-        return False, T("超时", "timed out"), None
+        return False, T("超时", "timed out"), None, {}
     reset, result, infos, windows = None, None, [], {}
     for line in out.splitlines():
         try:
@@ -772,9 +961,9 @@ def ping_claude(model):
                     (T(f"，{fmt_ts(r)} 重置", f", resets {fmt_ts(r)}") if r else "")
         if not reset and infos:
             info += T("；限额事件 ", "; rate-limit events ") + json.dumps(infos, ensure_ascii=False)[:300]
-        return True, info, reset
+        return True, info, reset, windows
     why = (result or {}).get("result") or (err.strip().splitlines() or [T(f"claude 退出码 {rc}", f"claude exit code {rc}")])[-1]
-    return False, str(why)[:300], reset
+    return False, str(why)[:300], reset, windows
 
 
 # ---- 主流程 ----
@@ -841,31 +1030,36 @@ def prime_codex(names, ps, a, start):
     return rc
 
 
-def prime_claude(ps, a):
+def prime_claude(name, ps, a):
+    """一个 Claude 席位：到时间了就发一句话（Claude 没法免费查窗口有没有在计时，只能按上次拿到的重置时间来）。"""
     now = time.time()
-    if not claude_bin() or not claude_logged_in():
-        plog("claude: " + T("命令行 Claude 没登录（运行 `claude auth login`），6 小时后再看",
-                            "Claude CLI not logged in (run `claude auth login`); checking again in 6 hours"))
-        schedule(ps, CLAUDE, now + 6 * 3600, T("未登录", "not logged in"))
+    if not claude_bin() or not logged_in(name):
+        plog(f"{name}: " + T(f"命令行 Claude 没登录（运行 codex-pool login {name}），6 小时后再看",
+                             f"Claude CLI not logged in (run codex-pool login {name}); checking again in 6 hours"))
+        schedule(ps, name, now + 6 * 3600, T("未登录", "not logged in"))
         return 0
     if a.dry_run:
-        plog("claude: " + T("到时间了 → （dry-run，不发）", "due → (dry run, not sending)"))
+        plog(f"{name}: " + T("到时间了 → （dry-run，不发）", "due → (dry run, not sending)"))
         return 0
-    ok, info, reset = ping_claude(a.claude_model)
+    ok, info, reset, windows = ping_claude(name, a.claude_model)
+    remember_claude_limits(name, windows)
     if not ok:
-        plog("claude: " + T("失败：", "failed: ") + info)
-        schedule(ps, CLAUDE, (reset or now + RETRY_LATER) + RESET_SLACK, T("失败：", "failed: ") + info[:80])
+        plog(f"{name}: " + T("失败：", "failed: ") + info)
+        schedule(ps, name, (reset or now + RETRY_LATER) + RESET_SLACK, T("失败：", "failed: ") + info[:80])
+        if classify_claude(info) == "auth":
+            with locked_state() as st:
+                st["seats"].setdefault(name, {})["disabled"] = True
         return 1
     if reset:
         fresh = abs(reset - (now + 5 * 3600)) < 300
-        plog("claude: " + T(f"已发送：{info}；5小时窗口{'刚启动' if fresh else '本来就在计时'}，{fmt_ts(reset)} 重置",
-                            f"sent: {info}; 5h window {'just started' if fresh else 'was already running'}, "
-                            f"resets {fmt_ts(reset)}"))
-        schedule(ps, CLAUDE, reset + RESET_SLACK, T("刚启动", "just started") if fresh else T("窗口在计时", "window running"))
+        plog(f"{name}: " + T(f"已发送：{info}；5小时窗口{'刚启动' if fresh else '本来就在计时'}，{fmt_ts(reset)} 重置",
+                             f"sent: {info}; 5h window {'just started' if fresh else 'was already running'}, "
+                             f"resets {fmt_ts(reset)}"))
+        schedule(ps, name, reset + RESET_SLACK, T("刚启动", "just started") if fresh else T("窗口在计时", "window running"))
     else:
-        plog("claude: " + T(f"已发送：{info}；但没拿到重置时间，1 小时后再看",
-                            f"sent: {info}; but got no reset time, checking again in 1 hour"))
-        schedule(ps, CLAUDE, now + 3600, T("没拿到重置时间", "no reset time"))
+        plog(f"{name}: " + T(f"已发送：{info}；但没拿到重置时间，1 小时后再看",
+                             f"sent: {info}; but got no reset time, checking again in 1 hour"))
+        schedule(ps, name, now + 3600, T("没拿到重置时间", "no reset time"))
     return 0
 
 
@@ -897,30 +1091,31 @@ def prime_lock():
         yield
 
 
-def prime_round(a, want, codex_all, auto):
-    """处理此刻已经到期的目标。返回 (退出码, 最新的计划)。"""
+def prime_round(a, codex_all, claude_all, auto):
+    """处理此刻已经到期的席位。返回 (退出码, 最新的计划)。"""
     with prime_lock():
         ps = load_prime_state()
         now = time.time()
 
-        def due(n):  # Codex 查询不花 token，手动运行时总是现查；Claude 没法白查，只按记下的重置时间来
-            if a.force or (n != CLAUDE and not auto):
+        def due(n, free_query):  # Codex 查询不花 token，手动运行时总是现查；Claude 没法白查，只按记下的重置时间来
+            if a.force or (free_query and not auto):
                 return True
             return ps.get(n, {}).get("next_check", 0) <= now
 
-        codex_due = [n for n in codex_all if due(n)]
-        claude_due = CLAUDE in want and due(CLAUDE)
+        codex_due = [n for n in codex_all if due(n, True)]
+        claude_due = [n for n in claude_all if due(n, False)]
         if not auto:
-            for n in [n for n in codex_all if n not in codex_due] + ([CLAUDE] if CLAUDE in want and not claude_due else []):
+            for n in [n for n in codex_all + claude_all if n not in codex_due + claude_due]:
                 e = ps.get(n, {})
                 plog(f"{n}: " + T(f"{e.get('note', '')}，{fmt_ts(e['next_check'])} 再看",
                                   f"{e.get('note', '')}; next check {fmt_ts(e['next_check'])}"))
         rc = 0
         if codex_due or claude_due:
             t0 = time.time()
-            with stay_awake(), ThreadPoolExecutor(max_workers=2) as ex:  # Codex 和 Claude 同时进行
+            # 所有席位同时进行：合盖时定时唤醒只醒 45 秒左右
+            with stay_awake(), ThreadPoolExecutor(max_workers=1 + len(claude_due)) as ex:
                 futs = ([ex.submit(prime_codex, codex_due, ps, a, t0)] if codex_due else []) + \
-                       ([ex.submit(prime_claude, ps, a)] if claude_due else [])
+                       [ex.submit(prime_claude, n, ps, a) for n in claude_due]
                 for f in futs:
                     rc |= f.result()
             if not a.dry_run:
@@ -933,12 +1128,17 @@ def cmd_prime(a):
     if a.auto and in_quiet_hours(a.quiet_hours, dt.datetime.now()):
         return 0
     with locked_state() as st:
-        order = list(st["order"])
+        targets = a.seats or seat_names(st, flag="prime")
+        unknown = [n for n in targets if n not in st["seats"]]
+        kinds = {n: st["seats"].get(n, {}).get("provider", CODEX) for n in targets}
         disabled = {n for n, s in st["seats"].items() if s.get("disabled")}
-    want = a.seats or (order + ([] if a.no_claude else [CLAUDE]))
-    codex_all = [n for n in want if n != CLAUDE and logged_in(n) and n not in disabled]
+    if unknown:
+        sys.exit(T(f"没有这些席位：{', '.join(unknown)}（codex-pool status 可以看有哪些）",
+                   f"No such seats: {', '.join(unknown)} (see codex-pool status)"))
+    codex_all = [n for n in targets if kinds[n] == CODEX and logged_in(n) and n not in disabled]
+    claude_all = [] if a.no_claude else [n for n in targets if kinds[n] == CLAUDE and n not in disabled]
     if not a.auto:
-        return prime_round(a, want, codex_all, auto=False)[0]
+        return prime_round(a, codex_all, claude_all, auto=False)[0]
 
     # 定时任务：先处理已到期的；下次定时检查之前还会到期的，等到那一刻再处理
     start = time.time()
@@ -946,11 +1146,11 @@ def cmd_prime(a):
         (ROOT / "prime_last_run").write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
     rc = 0
     for _ in range(30):  # 保险：一次最多处理 30 轮
-        r, ps = prime_round(a, want, codex_all, auto=True)
+        r, ps = prime_round(a, codex_all, claude_all, auto=True)
         rc |= r
         # 包括刚才那一轮进行期间到期的（next_check 已经过了的会立刻再来一轮）
-        pending = [ps[n]["next_check"] for n in codex_all + [CLAUDE]
-                   if n in want and n in ps and ps[n].get("next_check", 0) <= start + LOOKAHEAD]
+        pending = [ps[n]["next_check"] for n in codex_all + claude_all
+                   if n in ps and ps[n].get("next_check", 0) <= start + LOOKAHEAD]
         if not pending or a.dry_run:
             break
         sleep_until(min(pending) + 1)
@@ -1094,9 +1294,10 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
 
     while True:
         with locked_state() as st:
-            if not st["order"]:
-                sys.exit(T("池子是空的，先 init 再 login", "The pool is empty: run init, then login"))
-            limit = max_attempts or 3 * len(st["order"])
+            if not seat_names(st, CODEX, "pool"):
+                sys.exit(T("池子里还没有 Codex 席位：先 codex-pool add <名字>（或 init），再 login",
+                           "No Codex seats in the pool yet: codex-pool add <name> (or init), then login"))
+            limit = max_attempts or 3 * len(seat_names(st, CODEX, "pool"))
             now = time.time()
             seat = pick_seat(st, now, preferred)
             ready = earliest_ready(st)
@@ -1216,6 +1417,10 @@ def cmd_run(a):
     if not prompt:
         sys.exit(T("需要任务内容：run \"...\" 或 run - < task.txt 或 --prompt-file",
                    "Need a task: run \"...\", run - < task.txt, or --prompt-file"))
+    if a.claude:  # -- 后面的参数交给 claude -p
+        args = ["-p", *a.codex_args] + (["--output-format", "stream-json"] if a.raw else []) + ["--", prompt]
+        return run_pool_claude(args, wait=a.wait, limit_cooldown=a.limit_cooldown, rate_cooldown=a.rate_cooldown,
+                               max_attempts=a.max_attempts, resume_prompt=a.resume_prompt)
     return run_pool(strip_flag(a.codex_args, "--json"), prompt=prompt, raw=a.raw, wait=a.wait,
                     verbose=a.verbose, limit_cooldown=a.limit_cooldown, rate_cooldown=a.rate_cooldown,
                     max_attempts=a.max_attempts, resume_prompt=a.resume_prompt)
@@ -1295,6 +1500,8 @@ def shim_main(args):
         passthrough()  # 交互式 TUI、login、mcp 等原样交给真 codex（用你平时的 ~/.codex）
     if not rest or rest[0] == "help" or any(x in ("-h", "--help", "-V", "--version") for x in rest):
         passthrough()
+    if not pool_has(CODEX):  # 只用了别的功能（比如只预热），没有 Codex 席位进池子：codex 照常用
+        passthrough()
 
     opts, prompt, sub = split_exec_args(rest)
     raw = "--json" in opts
@@ -1317,9 +1524,551 @@ def shim_main(args):
     return run_pool(opts, prompt=prompt, sub=sub, raw=raw, final_only=not raw)
 
 
+# ---------------- Claude：claude -p 走池子（撞线换号接着跑）；交互式在额度最多的号上启动 ----------------
+
+# claude 的选项（来自 claude --help）：要值的、可变长的（吃到下一个 - 开头的为止）、值可有可无的
+CLAUDE_VALUE_OPTS = {
+    "--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file", "--autocompact", "--debug-file",
+    "--effort", "--environment", "--fallback-model", "--input-format", "--json-schema", "--max-budget-usd",
+    "--max-turns", "--model", "-n", "--name", "--output-format", "--permission-mode", "--permission-prompts",
+    "--permission-prompt-tool", "--plugin-dir", "--plugin-url", "--remote-control-session-name-prefix",
+    "--session-id", "--setting-sources", "--settings", "--system-prompt", "--system-prompt-file",
+    "--system-prompt-snapshot",
+}
+CLAUDE_MULTI_OPTS = {"--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools",
+                     "--disallowed-tools", "--file", "--mcp-config", "--tools"}
+CLAUDE_OPTIONAL_OPTS = {"--cloud", "-d", "--debug", "--from-pr", "--prompt-suggestions", "--remote-control",
+                        "-r", "--resume", "--teleport", "-w", "--worktree"}
+CLAUDE_SUBCOMMANDS = {"agents", "attach", "auth", "auto-mode", "config", "doctor", "gateway", "import", "install",
+                      "kill", "logs", "mcp", "migrate-installer", "plugin", "plugins", "purge", "respawn", "rm",
+                      "setup-token", "stop", "ultrareview", "update", "upgrade"}
+PRINT_FLAGS = ("-p", "--print")
+HELP_FLAGS = ("-h", "--help", "-v", "--version")
+
+
+def split_claude_args(args):
+    """把 claude 的参数拆成 (选项, 提示词 or None)，规则和 claude 自己解析时一样。"""
+    opts, prompt = [], None
+    i = 0
+    while i < len(args):
+        x = args[i]
+        if x == "--":
+            if prompt is None and i + 1 < len(args):
+                prompt = args[i + 1]
+                opts.extend(args[i + 2:])
+            break
+        if x.startswith("--") and "=" in x:
+            opts.append(x)
+        elif x in CLAUDE_VALUE_OPTS:
+            opts.extend(args[i:i + 2])
+            i += 2
+            continue
+        elif x in CLAUDE_MULTI_OPTS or x in CLAUDE_OPTIONAL_OPTS:
+            opts.append(x)
+            i += 1
+            while i < len(args) and not args[i].startswith("-"):
+                opts.append(args[i])
+                i += 1
+                if x in CLAUDE_OPTIONAL_OPTS:
+                    break
+            continue
+        elif x.startswith("-") and x != "-":
+            opts.append(x)
+        elif prompt is None:
+            prompt = x
+        else:
+            opts.append(x)  # 多出来的参数原样交给 claude，让它自己报错
+        i += 1
+    return opts, prompt
+
+
+def resume_target(opts):
+    """claude 参数里要接着聊的会话：(会话 id or None, 是不是 -c/--continue)。"""
+    for i, o in enumerate(opts):
+        if o.startswith("--resume="):
+            return o.split("=", 1)[1] or None, False
+        if o in ("-r", "--resume"):
+            nxt = opts[i + 1] if i + 1 < len(opts) else ""
+            return (nxt if nxt and not nxt.startswith("-") else None), False
+    return None, any(o in ("-c", "--continue") for o in opts)
+
+
+def without_resume(opts):
+    """去掉 -r/--resume [id]、-c、--session-id、--fork-session：换号接着跑时由我们指定 --resume。"""
+    out, i = [], 0
+    while i < len(opts):
+        o = opts[i]
+        if o in ("-r", "--resume"):
+            i += 2 if i + 1 < len(opts) and not opts[i + 1].startswith("-") else 1
+        elif o == "--session-id":
+            i += 2
+        elif o in ("-c", "--continue", "--fork-session") or o.startswith(("--resume=", "--session-id=")):
+            i += 1
+        else:
+            out.append(o)
+            i += 1
+    return out
+
+
+def without_opt(opts, name):
+    out, i = [], 0
+    while i < len(opts):
+        if opts[i] == name:
+            i += 2
+        elif opts[i].startswith(name + "="):
+            i += 1
+        else:
+            out.append(opts[i])
+            i += 1
+    return out
+
+
+def claude_projects(name):
+    return seat_home(name) / "projects"
+
+
+def claude_session_file(name, sid):
+    d = claude_projects(name)
+    hits = sorted(d.glob(f"*/{sid}.jsonl"), key=lambda p: p.stat().st_mtime) if d.is_dir() else []
+    return hits[-1] if hits else None
+
+
+def copy_claude_session(src, dst, sid):
+    """把会话记录从席位 src 复制到 dst 的同名项目目录里，dst 就能 --resume 它。"""
+    f = claude_session_file(src, sid)
+    if not f:
+        return False
+    to = claude_projects(dst) / f.parent.name
+    to.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(f, to / f.name)
+    extra = f.parent / sid  # 子代理等附属记录
+    if extra.is_dir():
+        shutil.copytree(extra, to / sid, dirs_exist_ok=True)
+    return True
+
+
+def claude_owner(names, sid):
+    """会话记录最新的那份在哪个 Claude 席位。"""
+    best = None
+    for n in names:
+        f = claude_session_file(n, sid)
+        if f and (best is None or f.stat().st_mtime > best[1]):
+            best = (n, f.stat().st_mtime)
+    return best[0] if best else None
+
+
+def ensure_claude_session(names, sid, dst):
+    owner = claude_owner(names, sid)
+    if owner and owner != dst:
+        mine, theirs = claude_session_file(dst, sid), claude_session_file(owner, sid)
+        if not mine or mine.stat().st_mtime < theirs.stat().st_mtime:
+            copy_claude_session(owner, dst, sid)
+    return owner is not None
+
+
+def newest_claude_session(names, cwd):
+    """全池里这个目录最近的 Claude 会话（对应 claude -c）：(会话 id, 席位) or (None, None)。"""
+    slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)  # Claude Code 的项目目录名就是这么来的
+    best = None
+    for n in names:
+        base = claude_projects(n)
+        # 超过 200 个字符的，Claude Code 会截断再加一段哈希
+        dirs = [base / slug] if len(slug) <= 200 else (list(base.glob(slug[:200] + "-*")) if base.is_dir() else [])
+        for f in (f for d in dirs if d.is_dir() for f in d.glob("*.jsonl")):
+            if not f.name.startswith("agent-") and (best is None or f.stat().st_mtime > best[0]):
+                best = (f.stat().st_mtime, f.stem, n)
+    return (best[1], best[2]) if best else (None, None)
+
+
+def scan_claude_transcripts(name, newest=3):
+    """交互式会话撞线时，会话记录里写着准确的恢复时间（quotaLimits.resetsAt）。看这个席位最近几个会话，
+    最后一条回复如果是还没到点的撞线提示，就把席位冷却到那一刻：codex-pool claude -c 会自动换到别的号接着聊。"""
+    d = claude_projects(name)
+    if not d.is_dir():
+        return None
+    now = time.time()
+    files = []
+    for f in d.glob("*/*.jsonl"):
+        with contextlib.suppress(OSError):
+            m = f.stat().st_mtime
+            if now - m < 7 * 86400:
+                files.append((m, f))
+    hit = None
+    for _, f in sorted(files, reverse=True)[:newest]:
+        try:
+            with open(f, "rb") as fh:
+                fh.seek(0, 2)
+                fh.seek(max(0, fh.tell() - 262144))
+                lines = fh.read().decode("utf-8", "ignore").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"assistant"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # 截断的第一行
+            if e.get("type") != "assistant":
+                continue
+            q = e.get("quotaLimits") or (e.get("apiErrorParams") or {}).get("rate_limit_info") or {}
+            r = _epoch(q.get("resetsAt"))
+            if e.get("isApiErrorMessage") and q.get("status") == "rejected" and r and r > now:
+                if not hit or r > hit[0]:
+                    hit = (r, q.get("rateLimitType") or "")
+            break  # 只看最后一条回复
+    if hit:
+        r, kind = hit
+        with locked_state() as st:
+            s = st["seats"].setdefault(name, {})
+            if s.get("cooldown_until", 0) < r + RESET_MARGIN:
+                s["cooldown_until"] = r + RESET_MARGIN
+                s["last_error"] = T(f"会话记录里显示撞上限了（{kind}）", f"a session transcript shows a limit hit ({kind})")
+                lim = dict(s.get("limits") or {}, at=int(now))
+                lim.update({"w_left": 0, "w_reset": r} if kind.startswith("seven_day") else {"h_left": 0, "h_reset": r})
+                s["limits"] = lim
+    return hit[0] if hit else None
+
+
+def classify_claude(msg, rejected=None):
+    if rejected or (msg and CLAUDE_LIMIT_RE.search(msg)):
+        return "limit"
+    if msg and re.search(r"\b429\b|too many requests|rate_limit_error", msg, re.I):
+        return "rate"
+    if msg and (CLAUDE_AUTH_RE.search(msg) or AUTH_RE.search(msg)):
+        return "auth"
+    return "other"
+
+
+def parse_claude_reset(msg, now=None):
+    """Claude 撞线提示里的恢复时间：'…|1764792000'、'resets 2pm'、'resets 3:30pm'、'resets Oct 9, 3pm'。"""
+    if not msg:
+        return None
+    now = now or time.time()
+    m = re.search(r"\|(\d{10})\b", msg)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"resets?\s+(?:at\s+)?(?:([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap])m?\b",
+                  msg, re.I)
+    if m:
+        mon, day, hh, mm, ap = m.groups()
+        hour = int(hh) % 12 + (12 if ap.lower() == "p" else 0)
+        base = dt.datetime.fromtimestamp(now)
+        if mon:
+            try:
+                t = dt.datetime.strptime(f"{mon[:3]} {day} {base.year}", "%b %d %Y").replace(hour=hour, minute=int(mm or 0))
+            except ValueError:
+                return None
+            if t.timestamp() < now - 86400:
+                t = t.replace(year=base.year + 1)
+            return t.timestamp()
+        t = base.replace(hour=hour, minute=int(mm or 0), second=0, microsecond=0)
+        if t.timestamp() <= now:
+            t += dt.timedelta(days=1)
+        return t.timestamp()
+    return parse_reset(msg, now)
+
+
+def run_claude_once(cmd, env, stdin_data, forward):
+    """跑一次 claude -p（stream-json）。forward：事件原样转发到 stdout，但 result 先扣下（换号重跑时不发）。"""
+    p = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    if stdin_data is not None:
+        def feed():
+            with contextlib.suppress(OSError):
+                p.stdin.write(stdin_data)
+                p.stdin.close()
+        threading.Thread(target=feed, daemon=True).start()
+    err_tail = deque(maxlen=50)
+
+    def drain_stderr():
+        for line in p.stderr:
+            err_tail.append(line.rstrip("\n"))
+
+    th = threading.Thread(target=drain_stderr, daemon=True)
+    th.start()
+    res = {"session_id": None, "result": None, "result_line": None, "rejected": None, "windows": {}}
+    try:
+        for line in p.stdout:
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                ev = {}
+            t = ev.get("type")
+            if t == "system" and ev.get("subtype") == "init":
+                res["session_id"] = ev.get("session_id") or res["session_id"]
+            elif t == "rate_limit_event":
+                info = ev.get("rate_limit_info") or {}
+                wins = dict(info.get("unifiedWindows") or {})
+                if info.get("rateLimitType") and info["rateLimitType"] not in wins:
+                    wins[info["rateLimitType"]] = info
+                res["windows"].update(wins)
+                if info.get("status") == "rejected":
+                    res["rejected"] = info
+            elif t == "result":
+                res["result"], res["result_line"] = ev, line
+                res["session_id"] = ev.get("session_id") or res["session_id"]
+                continue
+            if forward:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+        rc = p.wait()
+    except KeyboardInterrupt:
+        p.terminate()
+        p.wait()
+        raise
+    th.join(timeout=2)
+    res["rc"], res["stderr"] = rc, "\n".join(err_tail)
+    return res
+
+
+def emit_claude_result(fmt, res):
+    """按调用方要的 --output-format 交出最终结果：text 只要正文，json / stream-json 要 result 那一行。"""
+    if fmt in ("json", "stream-json"):
+        if res.get("result_line"):
+            sys.stdout.write(res["result_line"].rstrip("\n") + "\n")
+    elif res.get("result") and res["result"].get("result") is not None:
+        print(res["result"]["result"])
+    sys.stdout.flush()
+
+
+def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate_cooldown=120, max_attempts=0,
+                    resume_prompt=DEFAULT_RESUME_PROMPT, seat_hint=None):
+    """claude -p 的调度核心。args：给 claude 的参数（带 -p 和提示词）。撞线 → 冷却这个号，
+    会话记录复制到下一个号，用 --resume 接着跑。"""
+    real = claude_bin()
+    if not real:
+        sys.exit(T("找不到 claude：装一下 Claude Code，或设 CLAUDE_BIN=/path/to/claude",
+                   "claude not found: install Claude Code, or set CLAUDE_BIN=/path/to/claude"))
+    opts, prompt = split_claude_args(args)
+    fmt = opt_value(opts, "--output-format") or "text"
+    opts = [o for o in without_opt(opts, "--output-format") if o != "--verbose"]
+    if not any(o in PRINT_FLAGS for o in opts):
+        opts.insert(0, "-p")
+    persist = "--no-session-persistence" not in opts
+    want_sid, cont = resume_target(opts)
+    with locked_state() as st:
+        names = seat_names(st, CLAUDE)
+    for n in names:
+        scan_claude_transcripts(n)
+    preferred = seat_hint
+    if want_sid:
+        preferred = preferred or claude_owner(names, want_sid)
+    elif cont:
+        sid, owner = newest_claude_session(names, os.getcwd())
+        if sid:  # -c 换成全池里这个目录最近的会话
+            want_sid, preferred = sid, preferred or owner
+            opts = [o for o in opts if o not in ("-c", "--continue")] + ["--resume", sid]
+    session_id = session_seat = None
+    attempts, restarted = 0, False
+
+    while True:
+        with locked_state() as st:
+            pool = seat_names(st, CLAUDE, "pool")
+            if not pool:
+                sys.exit(T("池子里还没有 Claude 席位：先 codex-pool add <名字> --claude，再 login",
+                           "No Claude seats in the pool yet: codex-pool add <name> --claude, then login"))
+            limit = max_attempts or 3 * len(pool)
+            now = time.time()
+            seat = pick_seat(st, now, preferred, kind=CLAUDE)
+            ready = earliest_ready(st, CLAUDE)
+            if seat:
+                st["seats"].setdefault(seat, {})["last_used"] = now
+                st[LAST_KEY[CLAUDE]] = seat
+
+        if seat is None:
+            if ready is None:
+                log(T("没有能用的 Claude 席位（都没登录或登录失效被禁用），先 codex-pool status 看看再 login",
+                      "No usable Claude seat (none logged in, or all disabled); check codex-pool status, then log in"))
+                return 1
+            if not wait:
+                log(T(f"所有 Claude 席位都在冷却，最早 {fmt_ts(ready)} 恢复（codex-pool limits 可看详情）",
+                      f"All Claude seats are cooling down; the first is back at {fmt_ts(ready)} (details: codex-pool limits)"))
+                return EXIT_ALL_COOLING
+            wait_s = max(5, ready - time.time())
+            log(T(f"所有 Claude 席位都在冷却，睡到 {fmt_ts(ready)}（{int(wait_s // 60)} 分钟）",
+                  f"All Claude seats are cooling down; sleeping until {fmt_ts(ready)} ({int(wait_s // 60)} min)"))
+            time.sleep(wait_s)
+            continue
+
+        attempts += 1
+        if attempts > limit:
+            log(T(f"已经换了 {attempts - 1} 次席位还没跑完，停下",
+                  f"Switched seats {attempts - 1} times and still not done; stopping"))
+            return 1
+
+        resuming = session_id is not None and persist
+        if resuming and session_seat != seat and not copy_claude_session(session_seat, seat, session_id):
+            log(T("找不到上一个席位的会话记录，改为从头重跑", "Can't find the previous seat's session file; starting over"))
+            resuming, session_id = False, None
+        if resuming:
+            cmd = [real, *without_resume(opts), "--resume", session_id, "--output-format", "stream-json", "--verbose",
+                   "--", resume_prompt]
+            feed = None
+            log(T(f"→ {seat}：resume 会话 {session_id[:8]}…", f"→ {seat}: resuming session {session_id[:8]}…"))
+        else:
+            if want_sid:
+                ensure_claude_session(names, want_sid, seat)
+            cmd = [real, *opts, "--output-format", "stream-json", "--verbose"]
+            if prompt is not None:
+                cmd += ["--", prompt]
+            feed = stdin_data
+            log(T(f"→ {seat}：开始任务", f"→ {seat}: starting task"))
+
+        res = run_claude_once(cmd, seat_env(seat), feed, forward=(fmt == "stream-json"))
+        if res["session_id"] and persist:
+            session_id, session_seat = res["session_id"], seat
+        remember_claude_limits(seat, res["windows"])
+        r = res["result"] or {}
+        # 万一撞线了却按"成功"收尾：请求被拒（rejected）且结果只有一句撞线提示，照样当撞线处理
+        blocked = res["rejected"] is not None and len(str(r.get("result") or "")) < 300 and \
+            CLAUDE_LIMIT_RE.search(str(r.get("result") or ""))
+        if res["rc"] == 0 and res["result"] and not r.get("is_error") and not blocked:
+            with locked_state() as st:
+                s = st["seats"].setdefault(seat, {})
+                s["last_ok"] = time.time()
+                s.pop("last_error", None)
+            emit_claude_result(fmt, res)
+            log(T(f"✓ 完成（席位 {seat}，会话 {session_id}）", f"✓ done (seat {seat}, session {session_id})"))
+            return 0
+
+        msg = str(r.get("result") or "") or res["stderr"] or f"exit {res['rc']}"
+        kind = classify_claude(msg, res["rejected"])
+        if kind in ("limit", "rate"):
+            reset = (_epoch((res["rejected"] or {}).get("resetsAt")) or parse_claude_reset(msg)) if kind == "limit" else None
+            default = limit_cooldown if kind == "limit" else rate_cooldown
+            until = max(reset + RESET_MARGIN, time.time() + MIN_COOLDOWN) if reset else time.time() + default
+            with locked_state() as st:
+                s = st["seats"].setdefault(seat, {})
+                s["cooldown_until"] = until
+                s["last_error"] = msg[:300]
+            what = T("用量上限", "usage limit") if kind == "limit" else T("429 限流", "429 rate limit")
+            guess = "" if reset else T("（没解析到恢复时间，用默认值）", " (no reset time in the error, using the default)")
+            log(T(f"✗ {seat} 撞到{what}，冷却到 {fmt_ts(until)}{guess}，换下一个席位",
+                  f"✗ {seat} hit the {what}; cooling down until {fmt_ts(until)}{guess}, switching seats"))
+            continue
+        if kind == "auth":
+            with locked_state() as st:
+                s = st["seats"].setdefault(seat, {})
+                s["disabled"] = True
+                s["last_error"] = msg[:300]
+            log(T(f"✗ {seat} 登录失效，已禁用。修复：codex-pool login {seat}",
+                  f"✗ {seat} login expired, seat disabled. Fix: codex-pool login {seat}"))
+            continue
+        if resuming and not restarted:
+            restarted, session_id = True, None
+            log(T(f"resume 失败（{msg[:160]}），在 {seat} 上从头重跑一次",
+                  f"resume failed ({msg[:160]}); starting over once on {seat}"))
+            attempts -= 1
+            continue
+        emit_claude_result(fmt, res)  # 不是限流的错误：原样交给调用方
+        if not res["result"] and res["stderr"]:
+            print(res["stderr"], file=sys.stderr)
+        log(T(f"✗ 任务失败（不是限流，不换席位）：{msg[:500]}",
+              f"✗ task failed (not a rate limit, not switching seats): {msg[:500]}"))
+        return res["rc"] or 1
+
+
+def claude_print(args, seat_hint=None):
+    """claude -p ...：提示词可能在参数里，也可能从 stdin 来。"""
+    _, prompt = split_claude_args(args)
+    if prompt is None:
+        data = sys.stdin.read() if sys.stdin is not None and not sys.stdin.isatty() else ""
+        if not data.strip():
+            print(T("claude -p：没有提示词（参数或 stdin 都是空的）",
+                    "claude -p: no prompt given (the arguments and stdin are both empty)"), file=sys.stderr)
+            return 2
+    else:
+        data = read_piped_stdin()
+    return run_pool_claude(args, stdin_data=data, seat_hint=seat_hint)
+
+
+def claude_launch(args):
+    """codex-pool claude [--seat 名字] [claude 参数]：在额度最多的 Claude 席位上启动 Claude Code。
+    -c / -r 会把会话记录搬过来，所以撞线后退出、再 codex-pool claude -c，就在另一个号上接着聊。"""
+    seat_hint = None
+    if args[:1] == ["--seat"] and len(args) > 1:
+        seat_hint, args = args[1], args[2:]
+    help_asked = any(x in HELP_FLAGS for x in args)
+    if any(x in PRINT_FLAGS for x in args) and not help_asked:
+        return claude_print(args, seat_hint)
+    real = claude_bin()
+    if not real:
+        sys.exit(T("找不到 claude：装一下 Claude Code，或设 CLAUDE_BIN=/path/to/claude",
+                   "claude not found: install Claude Code, or set CLAUDE_BIN=/path/to/claude"))
+    if help_asked or (args[:1] and args[0] in CLAUDE_SUBCOMMANDS):
+        os.execve(real, [real, *args], interactive_env(os.environ.copy(), real))  # 子命令和帮助：交给你平时的 claude
+    with locked_state() as st:
+        names = seat_names(st, CLAUDE)
+        if seat_hint and st["seats"].get(seat_hint, {}).get("provider", CODEX) != CLAUDE:
+            sys.exit(T(f"没有叫 {seat_hint} 的 Claude 席位", f"No Claude seat named {seat_hint}"))
+    if not names:
+        sys.exit(T("还没有 Claude 席位：先 codex-pool add <名字> --claude（或 --home default 用你平时的登录）",
+                   "No Claude seats yet: codex-pool add <name> --claude (or --home default for your usual login)"))
+    for n in names:
+        scan_claude_transcripts(n)
+    opts, _ = split_claude_args(args)
+    want_sid, cont = resume_target(opts)
+    preferred, moved = None, ""
+    if want_sid:
+        preferred = claude_owner(names, want_sid)
+    elif cont:
+        sid, preferred = newest_claude_session(names, os.getcwd())
+        if sid:
+            want_sid = sid
+            args = [x for x in args if x not in ("-c", "--continue")] + ["--resume", sid]
+    with locked_state() as st:
+        now = time.time()
+        seat = seat_hint or pick_seat(st, now, preferred, kind=CLAUDE)
+        ready = earliest_ready(st, CLAUDE)
+        if seat:
+            st["seats"].setdefault(seat, {})["last_used"] = now
+            st[LAST_KEY[CLAUDE]] = seat
+    if not seat:
+        if ready:
+            log(T(f"所有 Claude 席位都在冷却，最早 {fmt_ts(ready)} 恢复", f"All Claude seats are cooling down until {fmt_ts(ready)}"))
+            return EXIT_ALL_COOLING
+        log(T("没有能用的 Claude 席位（都没登录或被禁用），先 codex-pool status 看看",
+              "No usable Claude seat (none logged in, or all disabled); check codex-pool status"))
+        return 1
+    if want_sid and ensure_claude_session(names, want_sid, seat) and preferred and preferred != seat:
+        moved = T(f"（会话从 {preferred} 搬过来接着聊）", f" (conversation carried over from {preferred})")
+    log(T(f"→ {seat}：启动 Claude Code", f"→ {seat}: starting Claude Code") + moved)
+    os.execve(real, [real, *args], interactive_env(seat_env(seat), real))
+
+
+def claude_shim_main(args):
+    """~/.local/bin/claude 调到这里：claude -p 走池子，其余（交互式、子命令）原样交给真正的 claude。"""
+    real = claude_bin()
+    if not real:
+        sys.exit(T("找不到 claude：装一下 Claude Code，或设 CLAUDE_BIN=/path/to/claude",
+                   "claude not found: install Claude Code, or set CLAUDE_BIN=/path/to/claude"))
+
+    def passthrough():
+        os.execve(real, [real, *args], interactive_env(os.environ.copy(), real))
+
+    if os.environ.get("CODEX_POOL_BYPASS") or not STATE_FILE.exists():
+        passthrough()
+    if not any(x in PRINT_FLAGS for x in args) or any(x in HELP_FLAGS for x in args) \
+            or (args[:1] and args[0] in CLAUDE_SUBCOMMANDS):
+        passthrough()
+    if (opt_value(args, "--input-format") or "text") != "text":
+        passthrough()  # 双向流式输入没法换号重放
+    if not pool_has(CLAUDE):  # 只用了别的功能（比如只预热），没有 Claude 席位进池子：claude 照常用
+        passthrough()
+    return claude_print(args)
+
+
 # ---------------- 管理命令 ----------------
 
 def read_identity(name):
+    if provider(name) == CLAUDE:
+        acct = claude_account(name)
+        if not acct:
+            return None
+        return {"email": acct.get("emailAddress"),
+                "plan": (acct.get("organizationType") or "").replace("claude_", "") or None,
+                "workspace": (acct.get("organizationUuid") or "")[:8]}
     p = seat_home(name) / "auth.json"
     if not p.exists():
         return None
@@ -1345,49 +2094,157 @@ def read_identity(name):
         return {"email": "?", "plan": d.get("auth_mode")}
 
 
-def cmd_init(a):
-    SEATS_DIR.mkdir(parents=True, exist_ok=True)
-    SHARED_DIR.mkdir(parents=True, exist_ok=True)
-    shared_cfg = SHARED_DIR / "config.toml"
-    if a.config_from:
-        shutil.copy2(Path(a.config_from).expanduser(), shared_cfg)
-    elif not shared_cfg.exists():
-        shared_cfg.write_text(T("# 所有席位共用的 codex 配置（model、sandbox 等）\n",
-                                "# Codex config shared by all seats (model, sandbox, ...)\n"))
+CLAUDE_SHARED = ("CLAUDE.md", "settings.json", "agents", "commands", "skills", "output-styles")
+
+
+def prepare_seat_dir(name, share=True):
+    """新席位的目录。Codex 席位共用一份 config.toml；Claude 席位默认用符号链接共用你 ~/.claude 里的
+    CLAUDE.md、settings.json、agents / commands / skills，改一处处处生效。用你自己目录的席位一律不动。"""
+    h = seat_cfg(name).get("home")
+    if h == "default":
+        return
+    home = seat_home(name)
+    home.mkdir(parents=True, exist_ok=True)
+    if h:
+        return
+    if provider(name) == CODEX:
+        SHARED_DIR.mkdir(parents=True, exist_ok=True)
+        shared_cfg = SHARED_DIR / "config.toml"
+        if not shared_cfg.exists():
+            shared_cfg.write_text(T("# 所有席位共用的 codex 配置（model、sandbox 等）\n",
+                                    "# Codex config shared by all seats (model, sandbox, ...)\n"))
+        link = home / "config.toml"
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(shared_cfg)
+    elif share:
+        for item in CLAUDE_SHARED:
+            src, link = Path.home() / ".claude" / item, home / item
+            if src.exists() and not link.exists() and not link.is_symlink():
+                link.symlink_to(src)
+
+
+def add_seat(name, kind, home=None, pool=None, prime=None, share=True):
+    """添加或修改一个席位，返回是不是新加的。"""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        sys.exit(T(f"席位名只能用字母数字 . _ -：{name}", f"Seat names may only use letters, digits, . _ -: {name}"))
+    if home and home != "default":
+        home = str(Path(home).expanduser().resolve())
     with locked_state() as st:
-        for name in a.seats:
-            if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-                sys.exit(T(f"席位名只能用字母数字 . _ -：{name}", f"Seat names may only use letters, digits, . _ -: {name}"))
-            home = seat_home(name)
-            home.mkdir(parents=True, exist_ok=True)
-            link = home / "config.toml"
-            if not link.exists() and not link.is_symlink():
-                link.symlink_to(shared_cfg)
-            if name not in st["order"]:
-                st["order"].append(name)
-            st["seats"].setdefault(name, {})
+        s = st["seats"].get(name)
+        if s and s.get("provider", CODEX) != kind:
+            sys.exit(T(f"{name} 已经是 {s.get('provider', CODEX)} 席位了：换个名字，或先 codex-pool remove {name}",
+                       f"{name} is already a {s.get('provider', CODEX)} seat: pick another name, or "
+                       f"codex-pool remove {name} first"))
+        new = s is None
+        s = st["seats"].setdefault(name, {})
+        s["provider"] = kind
+        if home:
+            s["home"] = home
+        if pool is not None:
+            s["pool"] = pool
+        if prime is not None:
+            s["prime"] = prime
+        if name not in st["order"]:
+            st["order"].append(name)
+        _sync_cfg(st)
+        clash = [n for n in seat_names(st, kind) if n != name and seat_home(n) == seat_home(name)]
+        if clash:  # 退出时不会写回状态文件
+            sys.exit(T(f"{clash[0]} 已经在用这个目录了（{seat_home(name)}）",
+                       f"{clash[0]} already uses that directory ({seat_home(name)})"))
+    prepare_seat_dir(name, share)
+    return new
+
+
+def cmd_add(a):
+    kind = CLAUDE if a.claude else CODEX
+    new = add_seat(a.name, kind, a.home, a.pool, a.prime, share=not a.no_share)
+    with locked_state() as st:
+        s = dict(st["seats"][a.name])
+    where = T("你平时的登录", "your usual login") if s.get("home") == "default" else str(seat_home(a.name))
+    flags = (T("进池子", "pool") if s.get("pool", True) else T("不进池子", "no pool")) + " · " + \
+            (T("预热", "prime") if s.get("prime", True) else T("不预热", "no prime"))
+    print(T(f"{'已添加' if new else '已更新'} {kind} 席位 {a.name}：{where}（{flags}）",
+            f"{'Added' if new else 'Updated'} {kind} seat {a.name}: {where} ({flags})"))
+    if not logged_in(a.name):
+        print(T(f"下一步：codex-pool login {a.name}", f"Next: codex-pool login {a.name}"))
+
+
+def cmd_init(a):
+    """init seat1 seat2 ...：一次加几个 Codex 席位。"""
+    if a.config_from:
+        SHARED_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(Path(a.config_from).expanduser(), SHARED_DIR / "config.toml")
+    for name in a.seats:
+        add_seat(name, CODEX)
+    with locked_state() as st:
         order = list(st["order"])
     print(T(f"池子在 {ROOT}，席位顺序：{' → '.join(order)}", f"Pool at {ROOT}, seat order: {' → '.join(order)}"))
     print(T("下一步给每个席位登录，例如：", "Next, log each seat in, e.g.:"))
     for n in a.seats:
-        print(f"  python3 {sys.argv[0]} login {n}")
+        print(f"  codex-pool login {n}")
+
+
+def cmd_remove(a):
+    with locked_state() as st:
+        if a.name not in st["seats"]:
+            sys.exit(T(f"没有席位 {a.name}", f"No seat named {a.name}"))
+        kind, own_dir = provider(a.name), st["seats"][a.name].get("home")
+        home, env = seat_home(a.name), seat_env(a.name)
+        st["seats"].pop(a.name)
+        st["order"] = [n for n in st["order"] if n != a.name]
+        for k in LAST_KEY.values():
+            if st.get(k) == a.name:
+                st.pop(k)
+    with prime_lock():
+        ps = load_prime_state()
+        if ps.pop(a.name, None) is not None:
+            save_prime_state(ps)
+    print(T(f"已从池子里去掉 {a.name}", f"Removed {a.name} from the pool"))
+    if not a.delete_login:
+        return
+    if own_dir:
+        print(T(f"它用的是你自己的目录（{home}），没删", f"It uses your own directory ({home}); left it alone"))
+        return
+    if kind == CLAUDE and claude_bin():  # 登录凭据可能在钥匙串里，先正常登出
+        subprocess.run([claude_bin(), "auth", "logout"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                       timeout=60)
+    shutil.rmtree(home, ignore_errors=True)
+    print(T(f"已删除它的登录和目录（{home}）", f"Deleted its login and directory ({home})"))
 
 
 def cmd_login(a):
-    home = seat_home(a.seat)
-    if not home.is_dir():
-        sys.exit(T(f"没有席位 {a.seat}，先 init {a.seat}", f"No seat named {a.seat}; run init {a.seat} first"))
-    if a.device_auth:
-        print(T("用设备码登录：把打印出的链接复制到【无痕窗口】，登录这个席位对应的账号。",
-                "Device-code login: open the printed link in a private window and sign in with this seat's account."))
+    with locked_state() as st:
+        known = a.seat in st["seats"]
+    if not known:
+        sys.exit(T(f"没有席位 {a.seat}，先 codex-pool add {a.seat}（Claude 加 --claude）",
+                   f"No seat named {a.seat}; codex-pool add {a.seat} first (add --claude for Claude)"))
+    if provider(a.seat) == CLAUDE:
+        b = claude_bin()
+        if not b:
+            sys.exit(T("找不到 claude：装一下 Claude Code，或设 CLAUDE_BIN=/path/to/claude",
+                       "claude not found: install Claude Code, or set CLAUDE_BIN=/path/to/claude"))
+        if not is_default_home(a.seat):
+            seat_home(a.seat).mkdir(parents=True, exist_ok=True)
+        print(T("会弹浏览器登录 Claude。浏览器里当前登录的 claude.ai 账号就是会被绑定的账号，\n"
+                "多账号时建议把链接复制到无痕窗口打开。",
+                "A browser window opens to log in to Claude. Whichever claude.ai account is signed in there\n"
+                "is the one this seat gets. With several accounts, open the link in a private window."))
+        rc = subprocess.call([b, "auth", "login"], env=seat_env(a.seat))
+        ident = read_identity(a.seat)
     else:
-        print(T("会弹浏览器授权。注意浏览器里当前登录的 ChatGPT 账号就是会被绑定的账号，\n"
-                "多账号时建议把授权链接复制到无痕窗口打开，或者用 --device-auth。",
-                "A browser window opens for authorization. Whichever ChatGPT account is signed in there\n"
-                "is the one this seat gets. With several accounts, open the link in a private window or use --device-auth."))
-    rc = subprocess.call([codex_bin(), "login", *(["--device-auth"] if a.device_auth else [])],
-                         env=seat_env(a.seat))
-    ident = read_identity(a.seat)
+        if a.device_auth:
+            print(T("用设备码登录：把打印出的链接复制到【无痕窗口】，登录这个席位对应的账号。",
+                    "Device-code login: open the printed link in a private window and sign in with this seat's account."))
+        else:
+            print(T("会弹浏览器授权。注意浏览器里当前登录的 ChatGPT 账号就是会被绑定的账号，\n"
+                    "多账号时建议把授权链接复制到无痕窗口打开，或者用 --device-auth。",
+                    "A browser window opens for authorization. Whichever ChatGPT account is signed in there\n"
+                    "is the one this seat gets. With several accounts, open the link in a private window or use --device-auth."))
+        if not is_default_home(a.seat):
+            seat_home(a.seat).mkdir(parents=True, exist_ok=True)
+        rc = subprocess.call([codex_bin(), "login", *(["--device-auth"] if a.device_auth else [])],
+                             env=seat_env(a.seat))
+        ident = read_identity(a.seat)
     if ident:
         print(T(f"{a.seat} 现在登录的是：{ident.get('email')}（{ident.get('plan')}）",
                 f"{a.seat} is now logged in as {ident.get('email')} ({ident.get('plan')})"))
@@ -1402,12 +2259,15 @@ def cmd_status(a):
     with locked_state() as st:
         order, seats = list(st["order"]), dict(st["seats"])
     if not order:
-        print(T("池子是空的，先 init", "The pool is empty: run init first"))
+        print(T("池子是空的：先 codex-pool add <名字>（Claude 席位加 --claude）",
+                "The pool is empty: codex-pool add <name> (add --claude for a Claude seat)"))
         return
     now = time.time()
     seen = {}
+    nw = max([10] + [len(n) + 1 for n in order])
     for name in order:
         s = seats.get(name, {})
+        kind = s.get("provider", CODEX)
         ident = read_identity(name)
         who = "" if not ident else f"{ident.get('email')} [{ident.get('plan')} · {T('空间', 'workspace')} {ident.get('workspace') or '?'}]"
         ok = False
@@ -1419,16 +2279,24 @@ def cmd_status(a):
             state = T(f"冷却到 {fmt_ts(s['cooldown_until'])}", f"cooling until {fmt_ts(s['cooldown_until'])}")
         else:
             state, ok = T("可用", "available"), True
-        print(f"{name:10s} {state:{24 if UI_LANG == 'zh' else 26}s} {who}")
+        notes = ([T("你平时的登录", "your usual login")] if s.get("home") == "default" else
+                 [s["home"]] if s.get("home") else []) + \
+                ([] if s.get("pool", True) else [T("不进池子", "no pool")]) + \
+                ([] if s.get("prime", True) else [T("不预热", "no prime")])
+        print(f"{name:{nw}s} {kind:6s} {state:{24 if UI_LANG == 'zh' else 26}s} {who}"
+              + (f"  ({' · '.join(notes)})" if notes else ""))
         if s.get("last_error") and not ok:
-            print(f"{'':10s} └ {s['last_error'][:140]}")
-        if a.check:
+            print(f"{'':{nw}s} └ {s['last_error'][:140]}")
+        if a.check and kind == CODEX:
             out = subprocess.run([codex_bin(), "login", "status"], env=seat_env(name),
                                  capture_output=True, text=True)
-            print(f"{'':10s} └ codex login status: {(out.stdout or out.stderr).strip()[:120]}")
-        if ident and ident.get("email"):
-            seen.setdefault(ident["email"], []).append(name)
-    for email, names in seen.items():
+            print(f"{'':{nw}s} └ codex login status: {(out.stdout or out.stderr).strip()[:120]}")
+        elif a.check:
+            info = claude_auth_status(name) or {}
+            print(f"{'':{nw}s} └ claude auth status: loggedIn={info.get('loggedIn')} {info.get('email') or ''}".rstrip())
+        if ident and ident.get("email") and ident["email"] != "?":
+            seen.setdefault((kind, ident["email"]), []).append(name)
+    for (_, email), names in seen.items():
         if len(names) > 1:
             print(T(f"⚠ {', '.join(names)} 登录的是同一个账号 {email}，它们共享同一份额度，等于没加席位",
                     f"⚠ {', '.join(names)} are logged into the same account {email}; they share one quota, "
@@ -1437,6 +2305,9 @@ def cmd_status(a):
 
 def cmd_reset(a):
     with locked_state() as st:
+        unknown = [n for n in a.seats if n not in st["seats"]]
+        if unknown:
+            sys.exit(T(f"没有这些席位：{', '.join(unknown)}", f"No such seats: {', '.join(unknown)}"))
         for name in (a.seats or st["order"]):
             s = st["seats"].setdefault(name, {})
             for k in ("cooldown_until", "disabled", "last_error"):
@@ -1451,8 +2322,8 @@ def cmd_strategy(a):
         cur = st.get("strategy", "balance")
     print({"balance": T("balance：按额度平衡（每周剩余 ÷ 离重置时间，越大越先用）",
                         "balance: quota-balanced (weekly % left ÷ hours to the reset, highest first)"),
-           "order": T("order：按 init 的顺序，永远先用第一个可用的",
-                      "order: init order, always the first available seat")}[cur])
+           "order": T("order：按添加的顺序，永远先用第一个可用的",
+                      "order: the order seats were added in; always the first available seat")}[cur])
 
 
 def cmd_lang(a):
@@ -1477,10 +2348,40 @@ def cmd_lang(a):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=T("把多个 Codex 席位缝成一个池子", "Stitch several Codex seats into one pool"))
+    ap = argparse.ArgumentParser(description=T("把几个 Codex / Claude Code 账号缝成一个池子。每个功能都可以单独用。",
+                                               "Stitch several Codex / Claude Code accounts into one pool. "
+                                               "Every feature can be used on its own."))
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("init", help=T("创建席位（顺序就是优先级）", "create seats (order = priority)"))
+    p = sub.add_parser("add", help=T("添加 / 修改一个席位（默认 Codex，加 --claude 是 Claude Code）",
+                                     "add or update a seat (Codex, or Claude Code with --claude)"))
+    p.add_argument("name")
+    p.add_argument("--claude", action="store_true", help=T("这是 Claude Code 席位", "this is a Claude Code seat"))
+    p.add_argument("--home", help=T("用这个配置目录；写 default 表示你平时的登录（~/.codex 或 ~/.claude）",
+                                    "use this config directory; `default` = your usual login (~/.codex or ~/.claude)"))
+    p.add_argument("--pool", action=argparse.BooleanOptionalAction, default=None,
+                   help=T("让任务调度用这个席位（默认开）", "route tasks to this seat (default: on)"))
+    p.add_argument("--prime", action=argparse.BooleanOptionalAction, default=None,
+                   help=T("给这个席位提前开始倒计时（默认开）", "start this seat's 5-hour windows early (default: on)"))
+    p.add_argument("--no-share", action="store_true",
+                   help=T("Claude 席位不共用 ~/.claude 里的 CLAUDE.md、settings.json 等",
+                          "Claude seats: don't share CLAUDE.md, settings.json etc. from ~/.claude"))
+    p.set_defaults(fn=cmd_add)
+
+    p = sub.add_parser("remove", help=T("从池子里去掉一个席位", "remove a seat from the pool"))
+    p.add_argument("name")
+    p.add_argument("--delete-login", action="store_true",
+                   help=T("顺便删掉它的登录和目录（你自己的目录不会删）",
+                          "also delete its login and directory (never touches your own directories)"))
+    p.set_defaults(fn=cmd_remove)
+
+    sub.add_parser("claude", help=T("在额度最多的 Claude 席位上启动 Claude Code（后面的参数原样交给 claude；"
+                                    "-c 会在别的号上接着聊）",
+                                    "start Claude Code on the Claude seat with the most quota (args go to claude; "
+                                    "-c continues the last conversation, even on another seat)"))
+
+    p = sub.add_parser("init", help=T("一次添加几个 Codex 席位（顺序就是优先级）",
+                                      "add several Codex seats at once (order = priority)"))
     p.add_argument("seats", nargs="+")
     p.add_argument("--config-from", help=T("拿这个 config.toml 当所有席位的共用配置",
                                            "use this config.toml as the config shared by all seats"))
@@ -1493,8 +2394,8 @@ def main(argv=None):
     p.set_defaults(fn=cmd_login)
 
     p = sub.add_parser("status", help=T("查看席位状态", "show seat status"))
-    p.add_argument("--check", action="store_true", help=T("顺便跑 codex login status 校验",
-                                                          "also verify with codex login status"))
+    p.add_argument("--check", action="store_true", help=T("顺便用 codex login status / claude auth status 校验",
+                                                          "also verify with codex login status / claude auth status"))
     p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("limits", help=T("向后端查询每个席位的真实用量，并据此校正冷却",
@@ -1517,7 +2418,7 @@ def main(argv=None):
                           "are skipped without touching the network"))
     p.add_argument("--quiet-hours", default="22-6", help=T("--auto 时的静默时段（默认 22-6，写 none 关掉）",
                                                            "quiet hours for --auto (default 22-6; none to disable)"))
-    p.add_argument("--no-claude", action="store_true", help=T("不管命令行 Claude", "leave the Claude CLI alone"))
+    p.add_argument("--no-claude", action="store_true", help=T("跳过 Claude 席位", "skip Claude seats"))
     p.add_argument("--claude-model", default="haiku", help=T("ping Claude 用的模型（默认 haiku）",
                                                              "model for pinging Claude (default: haiku)"))
     p.set_defaults(fn=cmd_prime)
@@ -1534,14 +2435,16 @@ def main(argv=None):
     p.add_argument("seats", nargs="*")
     p.set_defaults(fn=cmd_reset)
 
-    p = sub.add_parser("run", help=T("跑任务；-- 后面的参数原样交给 codex exec",
-                                     "run a task; anything after -- goes to codex exec as-is"))
+    p = sub.add_parser("run", help=T("跑任务；-- 后面的参数原样交给 codex exec（或 claude -p）",
+                                     "run a task; anything after -- goes to codex exec (or claude -p) as-is"))
     p.add_argument("prompt", nargs="?", help=T("任务内容；写 - 表示从 stdin 读", "the task; - reads it from stdin"))
     p.add_argument("--prompt-file")
+    p.add_argument("--claude", action="store_true", help=T("交给 Claude 席位跑（claude -p）",
+                                                           "run it on the Claude seats (claude -p)"))
     p.add_argument("--wait", action="store_true", help=T("全部冷却时睡到最早恢复的席位，而不是退出",
                                                          "when every seat is cooling, wait for the first one instead of exiting"))
-    p.add_argument("--raw", action="store_true", help=T("把 codex 的 JSONL 事件原样输出到 stdout",
-                                                        "print codex's raw JSONL events to stdout"))
+    p.add_argument("--raw", action="store_true", help=T("把事件原样输出到 stdout（codex 的 JSONL / claude 的 stream-json）",
+                                                        "print raw events to stdout (codex JSONL / claude stream-json)"))
     p.add_argument("--verbose", action="store_true", help=T("显示 codex 的 stderr 日志", "show codex's stderr log"))
     p.add_argument("--limit-cooldown", type=int, default=3600, help=T("用量上限且解析不到恢复时间时的冷却秒数",
                                                                       "cooldown (s) after a usage limit with no reset time"))
@@ -1554,6 +2457,10 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["shim"]:
         return shim_main(argv[1:]) or 0
+    if argv[:1] == ["claude-shim"]:
+        return claude_shim_main(argv[1:]) or 0
+    if argv[:1] == ["claude"]:  # 后面的参数全是 claude 的，不让 argparse 碰
+        return claude_launch(argv[1:]) or 0
     codex_args = []
     if "--" in argv:  # `--` 之后的全部原样交给 codex exec
         i = argv.index("--")

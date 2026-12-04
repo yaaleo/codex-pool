@@ -1,0 +1,5 @@
+#!/bin/sh
+# codex-pool-claude-shim：`claude -p` 走 Claude 席位池（撞线自动换号接着跑），交互式和子命令原样交给真正的 claude。
+# `claude -p` goes through the pool's Claude seats; interactive sessions and subcommands go straight to the real claude.
+# 临时绕过 / bypass once: CODEX_POOL_BYPASS=1 claude -p ...   卸载 / uninstall: delete this file.
+exec /usr/bin/python3 "${CODEX_POOL_ROOT:-$HOME/.codex-pool}/codex_pool.py" claude-shim "$@"

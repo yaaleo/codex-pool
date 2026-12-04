@@ -1,9 +1,10 @@
 #!/bin/sh
-# 安装 codex-pool。
-#   sh install.sh            只装 codex-pool 命令（~/.local/bin/codex-pool）
-#   sh install.sh --shim     再让 `codex exec` / `codex review` 自动走席位池
-#   sh install.sh --prime    再开启定时预热（macOS launchd，每 10 分钟看一眼，22:00-6:00 静默）
-#   sh install.sh --claude   再装命令行 claude（用 Claude 桌面 App 自带的那份，macOS）
+# 安装 codex-pool。每个选项都是可选的，只装你要的。
+#   sh install.sh                只装 codex-pool 命令（~/.local/bin/codex-pool）
+#   sh install.sh --shim         再让 `codex exec` / `codex review` 自动走席位池
+#   sh install.sh --claude-shim  再让 `claude -p` 自动走 Claude 席位池（交互式 claude 不受影响）
+#   sh install.sh --prime        再开启定时预热（macOS launchd，每 10 分钟看一眼，22:00-6:00 静默）
+#   sh install.sh --claude       只装命令行 claude（用 Claude 桌面 App 自带的那份，macOS）
 # 合盖定时唤醒另装：sudo sh wake/install.sh
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,7 +27,12 @@ install -m 755 "$here/codex_pool.py" "$ROOT/codex_pool.py"
 ln -sf "$ROOT/codex_pool.py" "$BIN/codex-pool"
 say "✓ codex-pool 命令 → $BIN/codex-pool" "✓ codex-pool command → $BIN/codex-pool"
 
-ours() { [ ! -e "$1" ] || grep -q "$2" "$1"; }  # 不存在，或者是本项目放的
+ours() {  # 不存在，或者是本项目放的（带着其中一个标记）
+  f=$1; shift
+  [ -e "$f" ] || return 0
+  for m in "$@"; do grep -q "$m" "$f" && return 0; done
+  return 1
+}
 for arg in "$@"; do
   case "$arg" in
     --shim)
@@ -38,11 +44,26 @@ for arg in "$@"; do
         say "! $BIN/codex 已存在且不是本项目的，没动它" "! $BIN/codex exists and isn't ours; left it alone"
       fi ;;
     --claude)
-      if ours "$BIN/claude" claude-cli-wrapper; then
+      if grep -q codex-pool-claude-shim "$BIN/claude" 2>/dev/null; then
+        say "✓ $BIN/claude 已经是 claude shim 了（它也会用 Claude App 自带的那份）" \
+            "✓ $BIN/claude is already the claude shim (it uses the app-bundled claude too)"
+      elif ours "$BIN/claude" claude-cli-wrapper; then
         install -m 755 "$here/bin/claude" "$BIN/claude"
         say "✓ 命令行 claude 已就绪，先运行一次：claude auth login" "✓ claude CLI ready; run this once: claude auth login"
       else
         say "! $BIN/claude 已存在且不是本项目的，没动它" "! $BIN/claude exists and isn't ours; left it alone"
+      fi ;;
+    --claude-shim)
+      if ours "$BIN/claude" claude-cli-wrapper codex-pool-claude-shim; then
+        install -m 755 "$here/bin/claude-shim" "$BIN/claude"
+        say "✓ claude -p 已接入 Claude 席位池（临时绕过：CODEX_POOL_BYPASS=1）；交互式 claude 照旧" \
+            "✓ claude -p now goes through the Claude seats (bypass once: CODEX_POOL_BYPASS=1); interactive claude is unchanged"
+      else  # 那里是你自己装的 claude（比如官方安装器的符号链接）：shim 放到别处，排在 PATH 前面
+        mkdir -p "$ROOT/bin"
+        install -m 755 "$here/bin/claude-shim" "$ROOT/bin/claude"
+        say "✓ claude shim 装在 $ROOT/bin/claude（$BIN/claude 是你自己的 claude，没动）。把它排到 PATH 最前面：" \
+            "✓ claude shim installed at $ROOT/bin/claude ($BIN/claude is your own claude; left it alone). Put it first on PATH:"
+        printf '    export PATH="%s/bin:$PATH"\n' "$ROOT"
       fi ;;
     --prime)
       P="$HOME/Library/LaunchAgents/com.codexpool.prime.plist"
@@ -58,5 +79,5 @@ for arg in "$@"; do
 done
 case ":$PATH:" in *":$BIN:"*) ;; *) say "提示：把 $BIN 加进 PATH（例如在 ~/.zshrc 里加 export PATH=\"\$HOME/.local/bin:\$PATH\"）" \
          "Tip: add $BIN to your PATH (e.g. put export PATH=\"\$HOME/.local/bin:\$PATH\" in ~/.zshrc)" ;; esac
-say "下一步：codex-pool init seat1 seat2 seat3，然后逐个 codex-pool login seatN" \
-    "Next: codex-pool init seat1 seat2 seat3, then codex-pool login seatN for each"
+say "下一步：codex-pool add <名字>（Claude Code 席位加 --claude），再 codex-pool login <名字>" \
+    "Next: codex-pool add <name> (add --claude for a Claude Code seat), then codex-pool login <name>"
