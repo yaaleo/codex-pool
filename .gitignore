@@ -1,0 +1,12 @@
+# 登录信息和运行状态永远不进仓库
+seats/
+auth.json
+state.json
+state.lock
+prime_state.json
+prime.lock
+prime_last_run
+*.log
+__pycache__/
+*.pyc
+.DS_Store
