@@ -2,187 +2,189 @@
 
 # 🧵 codex-pool
 
-**把几个 Codex 席位缝成一个池子。**
-撞到额度自动换号、接着跑；用不完会作废的额度先用；合上盖子也能准点"预热" 5 小时窗口。
-
-*Pool several Codex CLI seats into one: automatic failover with cross-account resume,
-quota-aware seat balancing, and scheduled window priming that works even with the lid closed.*
+**Stitch several Codex seats into one pool.**
+Hit a usage limit and it switches seats and picks up where it left off. Quota that would expire unused gets spent first.
+And your 5-hour windows start right on schedule, even with the lid closed.
 
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-launchd-000000?logo=apple&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
+**English** · [简体中文](README.zh-CN.md)
+
 </div>
 
 ---
 
-## 😩 痛点
+## 😩 The problem
 
-Codex 订阅的额度是**按人**算的：每个账号都有一个 5 小时窗口，外加一个每周上限。手上有好几个席位时，经常是这样：
+Codex subscription limits are **per person**: every account gets a rolling 5-hour window plus a weekly cap. If you juggle a few seats, this probably sounds familiar:
 
-- 任务跑到一半撞线 → 手动切账号 → 把任务重新讲一遍
-- 总是先用第一个号，用空了才轮到别的号，最后只能在剩下的几个里来回挤
-- 5 小时窗口从**第一次使用**才开始倒计时：早上 10 点开工，要到下午 3 点才刷新
+- A task hits the limit halfway through → you switch accounts by hand → you explain the whole task all over again
+- You always reach for the first account, so it runs dry while the others sit idle, and then you're squeezed into whatever's left
+- The 5-hour window only starts at your **first request**: start work at 10 a.m. and it won't refresh until 3 p.m.
 
-codex-pool 把这三件事都自动化了。
+codex-pool automates all three.
 
-## ✨ 它能做什么
+## ✨ What it does
 
 | | |
 |---|---|
-| 🔁 **自动换号，接着跑** | 撞到用量上限 / 429，这个席位就冷却到后端给的**真实**重置时间。任务的会话文件会搬到下一个席位，用 `resume` 继续，不用从头再来。 |
-| ⚖️ **按额度平衡** | 每个席位的分数 = 每周剩余% ÷ 离每周重置还有几小时。**用不完就会作废的额度先用**，几个号一起往下走，不会出现一个号先被用空的情况。 |
-| 🪄 **对你和 AI 都透明** | 装上 shim 后，`codex exec` / `codex review` 自动走池子，其他子命令原样交给真正的 codex。Claude Code 之类的工具调用 codex 时，也会自动用上池子。 |
-| ⏰ **提前开始倒计时** | 5 小时窗口还没开始计时的席位，发一句 `Reply with exactly: OK`，让它的窗口开始计时；已经在计时的绝不打扰。Codex 会先**免费**查询再决定。命令行 Claude 也支持。 |
-| 🌙 **合上盖子也准点** | 每天 6:00、12:00、17:00 定时唤醒 Mac：屏幕不亮，大约醒 45 秒，干完活再睡回去。22:00 到 6:00 不运行。 |
-| 🪶 **很轻** | 没有常驻进程，纯 Python 标准库，零依赖。没到期时每 10 分钟只"看一眼表"：0.07 秒，不联网。 |
+| 🔁 **Fail over, keep going** | On a usage limit or a 429, the seat cools down until the **real** reset time reported by the backend. The task's session file moves to the next seat and continues with `resume`. Nothing starts over. |
+| ⚖️ **Quota-aware balancing** | Each seat is scored *weekly % left ÷ hours until the weekly reset*. **Quota that's about to expire gets used first**, so your seats drain together instead of one running empty early. |
+| 🪄 **Invisible to you and your agents** | With the shim installed, `codex exec` / `codex review` go through the pool, and every other subcommand passes straight to the real codex. Tools like Claude Code that call codex get the pool for free. |
+| ⏰ **Start the clock early** | If a seat's 5-hour window hasn't started yet, codex-pool sends a single `Reply with exactly: OK` to start it. Windows that are already running are never touched. Codex seats are checked with a **free** quota query first. The Claude Code CLI is supported too. |
+| 🌙 **On time, lid closed** | Wakes the Mac at 6:00, 12:00 and 17:00. The screen stays dark, the Mac is awake for about 45 seconds, then it goes back to sleep. Nothing runs between 22:00 and 6:00. |
+| 🪶 **Featherweight** | No resident daemon, pure Python standard library, zero dependencies. When nothing is due, the 10-minute tick just checks the clock: 0.07 s, no network. |
 
-## 🧠 工作原理
+## 🧠 How it works
 
 ```mermaid
 flowchart LR
-    A["codex exec 任务"] --> S{"shim"}
-    S -->|"挑分数最高的席位"| P["seat A"]
-    P -->|"完成"| D["输出最终回复"]
-    P -->|"撞到上限 / 429"| C["seat A 冷却到真实重置时间"]
-    C -->|"会话文件搬过去 + resume"| Q["seat B 接着跑"]
+    A["codex exec task"] --> S{"shim"}
+    S -->|"pick the highest-scoring seat"| P["seat A"]
+    P -->|"done"| D["print the final reply"]
+    P -->|"usage limit / 429"| C["seat A cools down until its real reset time"]
+    C -->|"move session file + resume"| Q["seat B carries on"]
     Q --> D
 ```
 
 ```mermaid
 flowchart LR
-    T["每 10 分钟<br/>（合盖时 6/12/17 点唤醒）"] --> R{"有窗口到期了？"}
-    R -->|"没有：0.07 秒结束"| Z["继续睡"]
-    R -->|"有"| Q["免费查询额度"]
-    Q -->|"已在计时"| N["记下重置时间，到时再看"]
-    Q -->|"没在计时"| P["发一句话，倒计时开始"]
+    T["every 10 minutes<br/>(lid closed: wake at 6 / 12 / 17)"] --> R{"any window due?"}
+    R -->|"no: done in 0.07 s"| Z["back to sleep"]
+    R -->|"yes"| Q["free quota query"]
+    Q -->|"already counting"| N["note the reset time, check back then"]
+    Q -->|"not started"| P["send one line, clock starts"]
 ```
 
-## 🚀 快速开始
+## 🚀 Quick start
 
-先准备好：
-- [Codex CLI](https://github.com/openai/codex)：`npm i -g @openai/codex`，或者用 ChatGPT 桌面 App 自带的那份；
-- Python 3.9+（macOS 自带）；
-- `~/.local/bin` 在 `PATH` 里。
+You'll need:
+- [Codex CLI](https://github.com/openai/codex): `npm i -g @openai/codex`, or the copy bundled with the ChatGPT desktop app
+- Python 3.9+ (preinstalled on macOS)
+- `~/.local/bin` on your `PATH`
 
 ```bash
 git clone https://github.com/yaaleo/codex-pool.git && cd codex-pool
-sh install.sh --shim                 # 装 codex-pool 命令，并让 codex exec 走池子
+sh install.sh --shim                 # install codex-pool and route codex exec through the pool
 
-codex-pool init seat1 seat2 seat3    # 每个席位一个独立的 CODEX_HOME
-codex-pool login seat1               # 浏览器登录；建议用无痕窗口，每个席位登录不同的账号
+codex-pool init seat1 seat2 seat3    # one isolated CODEX_HOME per seat
+codex-pool login seat1               # browser login: use a private window and a different account per seat
 codex-pool login seat2
 codex-pool login seat3
 
-codex-pool limits                    # 看各席位额度、优先级，以及下一个任务会用谁
-codex exec "把 README 里的错别字改掉"   # 照常使用即可
+codex-pool limits                    # quota, priority, and which seat the next task will use
+codex exec "fix the typos in the README"   # then just use codex as usual
 ```
 
-想开启"提前开始倒计时"（macOS）：
+To start 5-hour windows ahead of time (macOS):
 
 ```bash
-sh install.sh --prime                # 每 10 分钟看一眼，到期且没在计时才发一句话
-sudo sh wake/install.sh              # 合盖时也在 6:00 / 12:00 / 17:00 准点唤醒
-codex-pool prime --dry-run           # 看看现在的计划
+sh install.sh --prime                # check every 10 min; send one line only when a window is due and idle
+sudo sh wake/install.sh              # also wake on time at 6:00 / 12:00 / 17:00 with the lid closed
+codex-pool prime --dry-run           # see what it would do right now
 ```
 
-## 📟 命令一览
+> ℹ️ The CLI's own messages are currently in Chinese. Commands, flags and exit codes are the same in every language.
 
-| 命令 | 作用 |
+## 📟 Commands
+
+| Command | What it does |
 |---|---|
-| `codex-pool init seat1 seat2 …` | 创建席位 |
-| `codex-pool login seatN [--device-auth]` | 给席位登录 |
-| `codex-pool status [--check]` | 账号、冷却、禁用状态；同一个账号登了两个席位会提醒 |
-| `codex-pool limits` | 从后端读真实额度（不会让窗口开始计时），校正冷却，显示优先级 |
-| `codex-pool run "任务" [-- codex exec 参数]` | 不装 shim 时直接跑任务 |
-| `codex-pool prime [seat…\|claude] [--dry-run]` | 提前开始倒计时 |
-| `codex-pool strategy [balance\|order]` | 选席位的规则：按额度平衡（默认）/ 按顺序 |
-| `codex-pool reset [seat…]` | 清除冷却 / 禁用标记 |
+| `codex-pool init seat1 seat2 …` | Create seats |
+| `codex-pool login seatN [--device-auth]` | Log a seat in |
+| `codex-pool status [--check]` | Accounts, cooldowns, disabled seats; warns if one account is logged into two seats |
+| `codex-pool limits` | Read real quota from the backend (without starting any window), fix up cooldowns, show priority |
+| `codex-pool run "task" [-- codex exec args]` | Run a task without the shim |
+| `codex-pool prime [seat…\|claude] [--dry-run]` | Start idle 5-hour windows early |
+| `codex-pool strategy [balance\|order]` | Seat selection: quota-balanced (default) or fixed order |
+| `codex-pool reset [seat…]` | Clear cooldown / disabled flags |
 
-退出码 `75` 表示所有席位都在冷却。这时运行 `codex-pool limits`，能看到最早哪个席位、几点恢复。
+Exit code `75` means every seat is cooling down. Run `codex-pool limits` to see which seat frees up first, and when.
 
-## ⚖️ 选席位：用不完就作废的先用
+## ⚖️ Picking a seat: use it or lose it
 
 ```
-分数 = 每周剩余% ÷ 离每周重置还有几小时
+score = weekly % left ÷ hours until the weekly reset
 ```
 
-| 席位 | 每周剩余 | 离重置 | 分数 | |
+| Seat | Weekly left | Resets in | Score | |
 |---|---|---|---|---|
-| A | 60% | 1 天 | **2.50** | ← 先用：明天就重置，不用就浪费了 |
-| B | 90% | 6 天 | 0.63 | |
-| C | 30% | 6 天 | 0.21 | 留着 |
+| A | 60% | 1 day | **2.50** | ← goes first: resets tomorrow, so anything left is wasted |
+| B | 90% | 6 days | 0.63 | |
+| C | 30% | 6 days | 0.21 | saved for later |
 
-几条附加规则：
-- 5 小时窗口剩不到 15% 的往后放，免得任务跑到一半被迫换号；
-- 分数只差一点时，接着用上一个席位，不来回切换，缓存更热；
-- `resume` 优先回到会话原来的席位；
-- 额度数据最多每 10 分钟刷新一次（查询免费，约 1 秒）。
+A few extra rules:
+- A seat with less than 15% left in its 5-hour window moves to the back, so tasks aren't forced to switch seats mid-run.
+- When scores are close, it sticks with the last seat: fewer switches, warmer cache.
+- `resume` prefers the seat that owns the session.
+- Quota snapshots refresh at most every 10 minutes (the query is free and takes about a second).
 
-## 📊 实测数据
+## 📊 Measured
 
-| 项目 | 结果 |
+| Question | Result |
 |---|---|
-| 查询额度会不会让窗口开始计时 | **不会**：没开始计时的窗口，重置时间会跟着查询时间往后挪 |
-| 一次 Codex 预热的花费 | 约 1.7 万输入 token（大部分命中缓存），5 个输出 token；额度面板仍显示剩 100% |
-| 一次 Claude 预热的花费 | Haiku，换掉默认系统提示：约 600 输入 token、4 输出 token |
-| 空闲检查 | 0.07 秒，约 18 MB，不联网 |
-| 合盖定时唤醒 | 醒约 45 秒；检查在 2 秒内完成；电量看不出变化 |
-| 刷新额度 | 3 个席位并行查询约 1 秒，临时进程用完即退出 |
+| Does checking quota start the window? | **No.** An idle window's reset time simply slides forward with each query |
+| Cost of one Codex prime | ~17k input tokens (mostly cache hits), 5 output tokens; the dashboard still shows 100% left |
+| Cost of one Claude prime | Haiku with a replaced system prompt: ~600 input tokens, 4 output tokens |
+| Idle check | 0.07 s, ~18 MB, no network |
+| Lid-closed scheduled wake | Awake ~45 s; checks finish within 2 s; no visible battery drain |
+| Quota refresh | 3 seats queried in parallel in ~1 s; helper processes exit immediately |
 
-## 🛠 开发历程
+## 🛠 How it was built
 
-这个项目是在一次和 [Claude Code](https://claude.com/claude-code) 的长对话里，一步步迭代出来的。每个阶段都保留在提交历史和 tag 里（`v0.1` 到 `v1.0`），包括中途走错的那一步：
+This project grew step by step out of one long conversation with [Claude Code](https://claude.com/claude-code). Every stage is preserved in the commit history and tags (`v0.1` → `v1.0`), including the wrong turn along the way (commit messages are in Chinese):
 
-| 版本 | 做了什么 |
+| Version | What changed |
 |---|---|
-| v0.1 | 初版：多席位、撞限额自动切换、跨账号 `resume` |
-| v0.2 | 没登录的席位不参与调度 |
-| v0.3 | 识别 "workspace out of credits"。⚠️ 当时以为额度是整个工作空间共享的，就把同一空间的席位一起冷却了 |
-| v0.4 | **纠错**：实测同一空间两个成员的额度互不影响，说明额度按成员算。改成只冷却撞线的席位，并新增 `limits`，从后端读真实用量和重置时间 |
-| v0.5 | `limits` 改成显示"剩余%"，和 Codex App 一致 |
-| v0.6 | 加上 shim：`codex exec` / `review` 自动走池子；调度核心重写 |
-| v0.7 | `prime`：给没开始计时的 5 小时窗口发一句话 |
-| v0.8 | 合盖友好：没联网就跳过、单次限时、"窗口有没有开始"判断得更准 |
-| v0.9 | 按真实重置时间安排下次检查；夜间不运行；命令行 Claude 也纳入 |
-| v0.10 | 配合定时唤醒：几分钟内就到期的窗口，等到期再一起处理 |
-| v0.11 | 各席位并行处理，在合盖唤醒的 45 秒内跑完 |
-| v0.12 | 刷新后十几秒内就处理；只在联网那几秒阻止睡眠 |
-| v0.13 | 按额度平衡选席位 |
-| v1.0 | 打包：README、一键安装 / 卸载、launchd 模板、合盖唤醒 |
+| v0.1 | First cut: multiple seats, automatic failover, cross-account `resume` |
+| v0.2 | Seats that aren't logged in are skipped |
+| v0.3 | Detect "workspace out of credits". ⚠️ Assumed quota was shared across the whole workspace, so every seat in it was cooled down together |
+| v0.4 | **Correction:** testing showed two members of the same workspace have independent quotas, so limits are per member. Now only the seat that hit the limit cools down, and the new `limits` command reads real usage and reset times from the backend |
+| v0.5 | `limits` shows "% left", matching the Codex app |
+| v0.6 | The shim: `codex exec` / `review` go through the pool; scheduler core rewritten |
+| v0.7 | `prime`: send one line to start an idle 5-hour window |
+| v0.8 | Lid-friendly: skip when offline, time-boxed runs, a sharper "has this window started?" check |
+| v0.9 | Next check scheduled from real reset times; quiet hours; Claude Code CLI added |
+| v0.10 | Plays well with scheduled wakes: windows due within a few minutes are waited for and handled together |
+| v0.11 | Seats primed in parallel to fit inside the ~45 s lid-closed wake |
+| v0.12 | Handled within seconds of a reset; sleep is held off only for the few seconds of network work |
+| v0.13 | Quota-aware seat balancing |
+| v1.0 | Packaging: README, one-step install / uninstall, launchd templates, lid-closed wake |
 
-## ❓ 常见问题
+## ❓ FAQ
 
 <details>
-<summary><b>登录信息存在哪？会上传吗？</b></summary>
+<summary><b>Where are my logins stored? Are they uploaded anywhere?</b></summary>
 
-每个席位有自己独立的 `CODEX_HOME`，登录信息在 `~/.codex-pool/seats/<席位名>/auth.json`，只在你自己的电脑上。本项目没有任何服务器，只调用你本机的 `codex` / `claude` 命令。
+Each seat has its own `CODEX_HOME`; credentials live in `~/.codex-pool/seats/<seat>/auth.json` and never leave your machine. There's no server: codex-pool only runs the `codex` / `claude` commands already on your computer.
 </details>
 
 <details>
-<summary><b>Linux 能用吗？</b></summary>
+<summary><b>Does it work on Linux?</b></summary>
 
-席位池本身（换号、resume、平衡、shim）只依赖 Python 标准库和 Unix 文件锁，Linux 上也能用。定时预热和合盖唤醒用的是 macOS 的 launchd / pmset；在 Linux 上，可以用 cron 或 systemd timer 每 10 分钟运行一次 `codex-pool prime --auto`。
+The pool itself (failover, resume, balancing, the shim) only needs the Python standard library and Unix file locks, so it works on Linux too. Scheduled priming and lid-closed wakes use macOS launchd / pmset; on Linux, run `codex-pool prime --auto` every 10 minutes from cron or a systemd timer.
 </details>
 
 <details>
-<summary><b>怎么临时不走池子？怎么卸载？</b></summary>
+<summary><b>How do I bypass the pool for one command? How do I uninstall?</b></summary>
 
-临时不走池子：`CODEX_POOL_BYPASS=1 codex exec ...`
+Bypass once: `CODEX_POOL_BYPASS=1 codex exec ...`
 
-卸载：`sh uninstall.sh` 会保留各席位的登录，加 `--purge` 连登录一起删；合盖唤醒用 `sudo sh wake/uninstall.sh` 卸载。
+Uninstall: `sh uninstall.sh` keeps your seat logins; add `--purge` to delete those too. Remove the lid-closed wake with `sudo sh wake/uninstall.sh`.
 </details>
 
 <details>
-<summary><b>"提前开始倒计时"能多给我额度吗？</b></summary>
+<summary><b>Does starting windows early give me more quota?</b></summary>
 
-不能。每周上限不变，它只是让 5 小时窗口更早开始、更早刷新。如果你常常先撞到每周上限，它帮不上什么忙。
+No. The weekly cap doesn't change; your 5-hour windows just start, and refresh, earlier. If you usually hit the weekly cap first, it won't help much.
 </details>
 
-## ⚠️ 免责声明
+## ⚠️ Disclaimer
 
-本项目与 OpenAI、Anthropic 没有任何关系。请只用于**你本人合法持有**的账号和席位，并遵守各服务的使用条款。多账号轮换、自动发送请求等用法，可能不被某些服务条款允许，请自行判断，风险自负。
+This project is not affiliated with OpenAI or Anthropic. Use it only with accounts and seats you legitimately hold, and follow each service's terms. Rotating between accounts or sending automated requests may not be allowed under some terms of service. Judge for yourself; use at your own risk.
 
 ## 📄 License
 
