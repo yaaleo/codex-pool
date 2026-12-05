@@ -6,6 +6,7 @@ Every feature is optional, use only what you need:
           a limit (codex exec / review through the codex shim; claude -p through the claude shim)
   prime   start idle 5-hour windows early with a one-line request (scheduled: install.sh --prime)
   limits  every seat's quota at a glance
+  delegate  a Claude session hands a big task to another Claude seat and gets back only a short report
 
   codex-pool add NAME [--claude] [--home PATH|default] [--no-pool] [--no-prime] [--reserve]
   codex-pool init seat1 seat2 ...                      shortcut: add several Codex seats
@@ -13,25 +14,36 @@ Every feature is optional, use only what you need:
   codex-pool remove NAME | status | limits
   codex-pool run [--claude] "task" [-- extra args]     run one task on the pool
   codex-pool claude [claude args]                      Claude Code on the Claude seat with the most quota
+  codex-pool delegate [--review] [--resume ID] "brief" another Claude seat does the task; prints a short report
   codex-pool prime [NAME...] [--dry-run]               start idle 5-hour windows
   codex-pool strategy [balance|order] | lang [auto|zh|en] | reset [NAME...]
+  codex-pool reserve-usual [claude|codex] [on|off]     keep the seat your usual login is on in reserve
   codex-pool shim ... / claude-shim ...                what ~/.local/bin/codex and ~/.local/bin/claude call
 
 Scheduling (balance, the default): among seats of the right kind that aren't cooling down, prefer the
 highest "weekly % left / hours until the weekly reset", so quota that would expire unused goes first and
 the seats drain together. Seats nearly out of their 5-hour window go last; resume prefers the seat that
-owns the session. Reserve seats (add --reserve, e.g. the account you also use in an app) are used only
-when no other seat of their kind is available. Usage limit / 429 -> that seat cools down and the task
-resumes on the next seat (the session file is copied over); 401 / expired login -> the seat is disabled
-until you log in again.
+owns the session. Reserve seats (add --reserve, e.g. the account you also use in an app) guard their
+5-hour window: they join the balancing with their score x 0.5, and while their 5-hour window has under
+50% left they are kept for you, used only when no other seat of their kind is available. With
+reserve-usual on for a kind, any seat on the same account as your usual login (~/.claude.json /
+~/.codex/auth.json) is a reserve seat too, and that follows the login when it switches accounts.
+Usage limit / 429 -> that seat cools down and the task resumes on the next seat (the session file is
+copied over); 401 / expired login -> the seat is disabled until you log in again.
 
 Logging in a Claude seat doesn't let the browser open by itself (one click there would bind whatever
 account it is signed in to): the login link goes to the clipboard and the terminal, to paste into a
 private window. --open-browser, and seats on your usual login (--home default), keep the old way.
 
+Delegate: a Claude session runs `codex-pool delegate "brief"` and another Claude seat (picked like any
+pooled task) does the work with acceptEdits and Bash, except that git push / commit / tag, gh, sudo,
+rm -rf and publishing or messaging commands are always denied. stdout gets only its short report and a
+summary line; the full run goes to $CODEX_POOL_ROOT/delegate-logs/. A delegate can't delegate again.
+
 Environment: CODEX_POOL_ROOT (default ~/.codex-pool), CODEX_BIN / CLAUDE_BIN (the real CLIs),
 CODEX_POOL_LANG (zh / en), CODEX_POOL_BYPASS=1 (the shims pass everything straight through),
-CODEX_POOL_NO_CLIPBOARD=1 (Claude logins leave the clipboard alone).
+CODEX_POOL_NO_CLIPBOARD=1 (Claude logins leave the clipboard alone), CODEX_POOL_DELEGATE_MODEL /
+CODEX_POOL_DELEGATE_EFFORT (delegate's defaults: opus / max).
 """
 import argparse
 import base64
@@ -46,6 +58,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -224,12 +237,29 @@ def seat_names(st, kind=None, flag=None):
     return out
 
 
-def claude_account(name):
-    """Claude 席位登录的账号（.claude.json 里的 oauthAccount），没登录返回 None。不用起进程，很快。"""
-    f = Path.home() / ".claude.json" if is_default_home(name) else seat_home(name) / ".claude.json"
+def login_file(kind, home=None):
+    """登录信息在哪个文件。home 是 None 表示你平时的登录：~/.claude.json（在 ~/.claude 外面）或 ~/.codex/auth.json；
+    别的配置目录（CLAUDE_CONFIG_DIR / CODEX_HOME）是目录里的 .claude.json / auth.json。"""
+    if kind == CLAUDE:
+        return Path.home() / ".claude.json" if home is None else Path(home) / ".claude.json"
+    return Path(home or Path.home() / ".codex") / "auth.json"
+
+
+def seat_login_file(name):
+    """席位的登录文件；--home default 的席位和你平时的登录是同一个文件。"""
+    return login_file(provider(name), None if is_default_home(name) else seat_home(name))
+
+
+def read_claude_account(f):
+    """.claude.json 里登录的账号（oauthAccount），没登录返回 None。不用起进程，很快。"""
     with contextlib.suppress(Exception):
-        return json.loads(f.read_text()).get("oauthAccount") or None
+        return json.loads(Path(f).read_text()).get("oauthAccount") or None
     return None
+
+
+def claude_account(name):
+    """Claude 席位登录的账号，没登录返回 None。"""
+    return read_claude_account(seat_login_file(name))
 
 
 # ---------------- 状态文件（带文件锁，可多个任务并发跑） ----------------
@@ -293,6 +323,8 @@ LIMITS_TTL = 600   # 额度快照多久刷新一次（查询免费，约 1-2 秒
 STICKY = 0.85      # 上一个任务用的席位，分数不比最好的差 15% 以上就接着用（少来回切换，缓存更热）
 LOW_5H = 15        # 5 小时窗口剩不到这么多 %，往后放（快撞线了，免得跑一半被迫换席位）
 LOW_WEEK = 5       # 每周剩不到这么多 %，resume 也不回原席位
+RESERVE_KEEP_5H = 50  # 备用席位的 5 小时窗口剩不到这么多 %，就留给你（同类的其它席位都用不了时才用）
+RESERVE_FACTOR = 0.5  # 备用席位参加按额度平衡时，分数乘这个数
 
 
 def seat_limits(st, name, now):
@@ -331,26 +363,87 @@ def ready_seats(st, now, kind=CODEX):
             if usable(st, n) and st["seats"].get(n, {}).get("cooldown_until", 0) <= now]
 
 
+_USUAL = {}  # 你平时的登录是哪个账号：种类 -> 身份 or None。一个命令里只读一次
+
+
+def usual_identity(kind):
+    """你平时的登录（~/.claude.json 或 ~/.codex/auth.json）现在是哪个账号，读法和 --home default 的席位一模一样。
+    选席位时是在状态锁里调的，所以只读一次文件、不起进程，结果在这个进程里一直沿用。"""
+    if kind not in _USUAL:
+        _USUAL[kind] = identity_at(kind, login_file(kind))
+    return _USUAL[kind]
+
+
+def email_key(ident):
+    """拿来比对账号的邮箱（不分大小写）。没登录、读不出邮箱（"?"）、API key 登录都返回 None，什么都不匹配。"""
+    e = str((ident or {}).get("email") or "").strip().lower()
+    return e if "@" in e else None
+
+
+def on_usual_account(name):
+    """席位登录的是不是你平时的登录那个账号（按邮箱比；--home default 的席位本来就是）。读不出来的一律不算。"""
+    with contextlib.suppress(Exception):  # 登录文件坏了也不能让选席位出错：当它不是
+        key = email_key(usual_identity(provider(name)))
+        return key is not None and email_key(read_identity(name)) == key
+    return False
+
+
+def reserve_usual_on(st, kind):
+    """codex-pool reserve-usual：这一类席位的备用跟不跟随你平时的登录（默认不跟随）。"""
+    return bool((st.get("reserve_usual") or {}).get(kind))
+
+
+def usual_reserve(st, name):
+    """reserve-usual 开着时，进池子、和你平时的登录同一个账号的席位自动算备用：你平时的登录换了账号，备用跟着换。"""
+    s = st["seats"].get(name, {})
+    return bool(reserve_usual_on(st, s.get("provider", CODEX)) and s.get("pool", True) and on_usual_account(name))
+
+
+def usual_reserve_seats(st, kind):
+    """和你平时的登录同一个账号、进池子的 kind 席位（reserve-usual 打开时它们自动当备用）。"""
+    return [n for n in seat_names(st, kind, "pool") if on_usual_account(n)]
+
+
 def is_reserve(st, name):
-    """备用席位：只在同类的其它席位都用不了（冷却 / 撞线 / 未登录 / 禁用）时才调度，比如你在 App 里要用的那个号。"""
-    return bool(st["seats"].get(name, {}).get("reserve"))
+    """备用席位保护的是 5 小时窗口（比如你在 App 里要用的那个号）：照样参加按额度平衡，分数乘 RESERVE_FACTOR；
+    5 小时窗口剩不到 RESERVE_KEEP_5H % 时先留给你（见 seat_plan）。
+    手动设的（add --reserve），或者 reserve-usual 开着时和你平时的登录同一个账号的。"""
+    return bool(st["seats"].get(name, {}).get("reserve")) or usual_reserve(st, name)
 
 
-def pick_seat(st, now, preferred=None, kind=CODEX):
-    ready = ready_seats(st, now, kind)
-    if not ready:
+def reserve_5h_low(st, name, now):
+    """最近一次知道的 5 小时窗口剩不到 RESERVE_KEEP_5H %。不知道的不算；过了重置时间的当作 100%（seat_limits）。"""
+    h_left = seat_limits(st, name, now)[0]
+    return h_left is not None and h_left < RESERVE_KEEP_5H
+
+
+def seat_plan(st, now, kind=CODEX, exclude=()):
+    """怎么选席位：返回 (候选, 最终分数, 留给你的备用席位, 席位 -> 是不是备用)。
+    候选是能用的席位，但备用席位的 5 小时窗口剩不到 RESERVE_KEEP_5H % 时先留给你，不算候选；一个候选都没有时
+    （非备用的都用不了，备用的又都不到这个数），退回到能用的备用席位，这是最后的办法。
+    分数 = seat_score（每周额度先平衡），备用席位再乘 RESERVE_FACTOR。pick_seat 和 limits 都按这个来。
+    exclude 里的席位当作用不了（delegate --review 要换一个席位）。"""
+    ready = [n for n in ready_seats(st, now, kind) if n not in exclude]
+    reserve = {n: is_reserve(st, n) for n in ready}
+    kept = [n for n in ready if reserve[n] and reserve_5h_low(st, n, now)]
+    cands = [n for n in ready if n not in kept]
+    if not cands:
+        cands, kept = kept, []
+    scores = {n: seat_score(st, n, now) * (RESERVE_FACTOR if reserve[n] else 1) for n in cands}
+    return cands, scores, kept, reserve
+
+
+def pick_seat(st, now, preferred=None, kind=CODEX, exclude=()):
+    cands, scores, _, reserve = seat_plan(st, now, kind, exclude)
+    if not cands:
         return None
-    main = [n for n in ready if not is_reserve(st, n)]
-    if main:  # 有非备用的席位能用，就只在它们里面挑（resume 也不回备用席位，会话会搬过去）
-        ready = main
-    if preferred in ready and not seat_low(st, preferred, now):
-        return preferred  # resume：回到会话原来的席位
+    if preferred in cands and not seat_low(st, preferred, now):
+        return preferred  # resume：回到会话原来的席位（它得是候选：留给你的备用席位不回，会话会搬过去）
     if st.get("strategy", "balance") == "order":
-        return ready[0]
-    scores = {n: seat_score(st, n, now) for n in ready}
-    best = max(ready, key=lambda n: scores[n])  # 分数一样时按添加顺序
+        return min(cands, key=lambda n: reserve[n])  # 按添加顺序，备用席位排在其它席位后面
+    best = max(cands, key=lambda n: scores[n])  # 分数一样时按添加顺序
     last = st.get(LAST_KEY[kind])
-    if last in ready and last != best and scores[last] >= STICKY * scores[best]:
+    if last in cands and last != best and scores[last] >= STICKY * scores[best]:
         return last
     return best
 
@@ -420,8 +513,9 @@ def refresh_limits_if_stale():
     remember_limits(results)
 
 
-def earliest_ready(st, kind=CODEX):
-    ts = [st["seats"].get(n, {}).get("cooldown_until", 0) for n in seat_names(st, kind, "pool") if usable(st, n)]
+def earliest_ready(st, kind=CODEX, exclude=()):
+    ts = [st["seats"].get(n, {}).get("cooldown_until", 0) for n in seat_names(st, kind, "pool")
+          if usable(st, n) and n not in exclude]
     return min(ts) if ts else None
 
 
@@ -752,13 +846,17 @@ def cmd_limits(a):
         for kind, label in ((CODEX, "Codex"), (CLAUDE, "Claude")):
             if not any(kinds.get(n) == kind for n in names) or not seat_names(st, kind, "pool"):
                 continue
-            ready = ready_seats(st, now, kind)
-            if strat == "balance" and len(ready) > 1:
+            cands, scores, kept, reserve = seat_plan(st, now, kind)  # 和 pick_seat 用同一套规则
+            if strat == "balance" and len(cands) > 1:
+                mark = T(f"（备用 ×{RESERVE_FACTOR:g}）", f" (reserve ×{RESERVE_FACTOR:g})")
                 print(T(f"{label} 优先级（每周剩余% ÷ 离每周重置的小时数，越大越先用）：",
                         f"{label} priority (weekly % left ÷ hours to the weekly reset, highest first): ") +
-                      "  ".join(f"{n} {seat_score(st, n, now):.2f}" + (T("（备用）", " (reserve)")
-                                                                         if is_reserve(st, n) else "")
-                                for n in sorted(ready, key=lambda n: (is_reserve(st, n), -seat_score(st, n, now)))))
+                      "  ".join(f"{n} {scores[n]:.2f}" + (mark if reserve[n] else "")
+                                for n in sorted(cands, key=lambda n: -scores[n])))
+            for n in kept:
+                h_left = seat_limits(st, n, now)[0]
+                print(T(f"{label} 备用席位 {n} 留给你：5小时剩 {h_left}% < {RESERVE_KEEP_5H}%",
+                        f"{label} reserve seat {n} kept for you: 5h {h_left}% < {RESERVE_KEEP_5H}%"))
             nxt = pick_seat(st, now, kind=kind)
             print(T(f"新的 {label} 任务会先用：{nxt or '（没有可用席位）'}",
                     f"Next {label} task goes to: {nxt or '(no seat available)'}")
@@ -1813,8 +1911,9 @@ def parse_claude_reset(msg, now=None):
     return parse_reset(msg, now)
 
 
-def run_claude_once(cmd, env, stdin_data, forward):
-    """跑一次 claude -p（stream-json）。forward：事件原样转发到 stdout，但 result 先扣下（换号重跑时不发）。"""
+def run_claude_once(cmd, env, stdin_data, forward, sink=None):
+    """跑一次 claude -p（stream-json）。forward：事件原样转发到 stdout，但 result 先扣下（换号重跑时不发）。
+    sink：每一行输出（包括 result）都原样交给它。"""
     p = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
     if stdin_data is not None:
@@ -1834,9 +1933,13 @@ def run_claude_once(cmd, env, stdin_data, forward):
     res = {"session_id": None, "result": None, "result_line": None, "rejected": None, "windows": {}}
     try:
         for line in p.stdout:
+            if sink:
+                sink(line)
             try:
                 ev = json.loads(line)
             except json.JSONDecodeError:
+                ev = {}
+            if not isinstance(ev, dict):
                 ev = {}
             t = ev.get("type")
             if t == "system" and ev.get("subtype") == "init":
@@ -1877,9 +1980,13 @@ def emit_claude_result(fmt, res):
 
 
 def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate_cooldown=120, max_attempts=0,
-                    resume_prompt=DEFAULT_RESUME_PROMPT, seat_hint=None):
+                    resume_prompt=DEFAULT_RESUME_PROMPT, seat_hint=None, force_seat=None, exclude=(), sink=None,
+                    emit=True, info=None):
     """claude -p 的调度核心。args：给 claude 的参数（带 -p 和提示词）。撞线 → 冷却这个号，
-    会话记录复制到下一个号，用 --resume 接着跑。"""
+    会话记录复制到下一个号，用 --resume 接着跑。
+    给 delegate 用的：force_seat 第一次就用这个席位（之后撞线照常换号）；exclude 里的席位不用；
+    sink 收到 claude 输出的每一行，每次开跑前还有一行 {"type": "codex_pool", "seat": ...}；
+    emit=False 不打印结果，最后的结果、席位、会话记进 info。"""
     real = claude_bin()
     if not real:
         sys.exit(T("找不到 claude：装一下 Claude Code，或设 CLAUDE_BIN=/path/to/claude",
@@ -1905,22 +2012,44 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
             opts = [o for o in opts if o not in ("-c", "--continue")] + ["--resume", sid]
     session_id = session_seat = None
     attempts, restarted = 0, False
+    forced = force_seat
 
     while True:
         with locked_state() as st:
             pool = seat_names(st, CLAUDE, "pool")
-            if not pool:
+            if not pool and not forced:
                 sys.exit(T("池子里还没有 Claude 席位：先 codex-pool add <名字> --claude，再 login",
                            "No Claude seats in the pool yet: codex-pool add <name> --claude, then login"))
-            limit = max_attempts or 3 * len(pool)
+            limit = max_attempts or 3 * max(1, len(pool))
             now = time.time()
-            seat = pick_seat(st, now, preferred, kind=CLAUDE)
-            ready = earliest_ready(st, CLAUDE)
+            if forced:
+                cool_until = st["seats"].get(forced, {}).get("cooldown_until", 0)
+                seat = forced if usable(st, forced) and cool_until <= now else None
+            else:
+                seat = pick_seat(st, now, preferred, kind=CLAUDE, exclude=exclude)
+            ready = earliest_ready(st, CLAUDE, exclude)
             if seat:
                 st["seats"].setdefault(seat, {})["last_used"] = now
                 st[LAST_KEY[CLAUDE]] = seat
 
+        if forced:
+            if seat is None:
+                if cool_until > now:
+                    log(T(f"{forced} 在冷却，{fmt_ts(cool_until)} 恢复；不写 --seat 就让池子自己挑",
+                          f"{forced} is cooling down until {fmt_ts(cool_until)}; leave out --seat to let the pool pick"))
+                    return EXIT_ALL_COOLING
+                log(T(f"{forced} 没登录或被禁用了：codex-pool login {forced}",
+                      f"{forced} isn't logged in or is disabled: codex-pool login {forced}"))
+                return 1
+            forced = None  # 只管第一次：撞线后照常换号
+
         if seat is None:
+            if exclude:  # delegate 的复查：除了做任务的那个席位，别的都用不了
+                others = ", ".join(exclude)
+                log(T(f"除了 {others}，没有能用的 Claude 席位" + (f"（最早 {fmt_ts(ready)} 恢复）" if ready else ""),
+                      f"No Claude seat other than {others} is ready" +
+                      (f" (the first is back at {fmt_ts(ready)})" if ready else "")))
+                return EXIT_ALL_COOLING if ready else 1
             if ready is None:
                 log(T("没有能用的 Claude 席位（都没登录或登录失效被禁用），先 codex-pool status 看看再 login",
                       "No usable Claude seat (none logged in, or all disabled); check codex-pool status, then log in"))
@@ -1959,7 +2088,9 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
             feed = stdin_data
             log(T(f"→ {seat}：开始任务", f"→ {seat}: starting task"))
 
-        res = run_claude_once(cmd, seat_env(seat), feed, forward=(fmt == "stream-json"))
+        if sink:
+            sink(json.dumps({"type": "codex_pool", "seat": seat, "resume": session_id if resuming else None}) + "\n")
+        res = run_claude_once(cmd, seat_env(seat), feed, forward=(fmt == "stream-json"), sink=sink)
         if res["session_id"] and persist:
             session_id, session_seat = res["session_id"], seat
         remember_claude_limits(seat, res["windows"])
@@ -1972,7 +2103,10 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
                 s = st["seats"].setdefault(seat, {})
                 s["last_ok"] = time.time()
                 s.pop("last_error", None)
-            emit_claude_result(fmt, res)
+            if info is not None:
+                info.update(seat=seat, session_id=res["session_id"], result=r)
+            if emit:
+                emit_claude_result(fmt, res)
             log(T(f"✓ 完成（席位 {seat}，会话 {session_id}）", f"✓ done (seat {seat}, session {session_id})"))
             return 0
 
@@ -2005,7 +2139,10 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
                   f"resume failed ({msg[:160]}); starting over once on {seat}"))
             attempts -= 1
             continue
-        emit_claude_result(fmt, res)  # 不是限流的错误：原样交给调用方
+        if info is not None:
+            info.update(seat=seat, session_id=res["session_id"], result=res["result"])
+        if emit:
+            emit_claude_result(fmt, res)  # 不是限流的错误：原样交给调用方
         if not res["result"] and res["stderr"]:
             print(res["stderr"], file=sys.stderr)
         log(T(f"✗ 任务失败（不是限流，不换席位）：{msg[:500]}",
@@ -2103,17 +2240,272 @@ def claude_shim_main(args):
     return claude_print(args)
 
 
+# ---------------- delegate：Claude 会话把大任务交给另一个 Claude 席位，只拿回一份短报告 ----------------
+# 调用方（常常是桌面 App 里的 Claude）只会记住 CLAUDE.md 里几行规则，所以该有的约束这里全都默认带上。
+
+DELEGATE_ENV = "CODEX_POOL_DELEGATE"  # 被委派的 claude 带着它（=1）；它再调 delegate 会被拒
+DELEGATE_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # claude --effort 的取值
+DELEGATE_LOGS = ROOT / "delegate-logs"
+DELEGATE_KEEP_LOGS = 50
+DELEGATE_REPORT_LINES, DELEGATE_REVIEW_LINES = 25, 15
+DELEGATE_MAX_LINES, DELEGATE_MAX_CHARS = 60, 6000  # 报告再长也只打印这么多（全文在日志里）：护住调用方的上下文
+DELEGATE_MAX_DENIALS = 10  # 被拒的权限最多列这么多条（去重后）
+# 委派出去的任务照样能跑 Bash（测试、构建），但这些一律拒绝；拒绝规则比允许规则优先
+DELEGATE_DENY = ("Bash(git push:*)", "Bash(gh:*)", "Bash(sudo:*)", "Bash(rm -rf:*)", "Bash(rm -fr:*)",
+                 "Bash(npm publish:*)", "Bash(yarn publish:*)", "Bash(pnpm publish:*)", "Bash(cargo publish:*)",
+                 "Bash(twine upload:*)", "Bash(gem push:*)", "Bash(docker push:*)", "Bash(osascript:*)",
+                 "Bash(mail:*)", "Bash(sendmail:*)")
+DELEGATE_DENY_GIT = ("Bash(git commit:*)", "Bash(git tag:*)")  # --allow-git 只放开这两条
+
+
+def delegate_system_prompt(lines, allow_git=False):
+    """--append-system-prompt：告诉被委派的那一方它是谁、不能做什么、最后交一份什么样的报告。"""
+    vcs = ("Don't push or publish anything and don't send messages; commit or tag only if the brief asks you to."
+           if allow_git else
+           "Don't commit, push, tag or publish anything, and don't send messages: the calling session does that.")
+    return ("You are a delegate working for another Claude session. It handed you this task through codex-pool "
+            "and will read only your final message.\n"
+            "- Do the task yourself. Never delegate it, or any part of it, to another agent "
+            "(no codex-pool delegate, claude -p or codex exec).\n"
+            "- Verify your own work: run the tests if there are any (and the build or linters the project uses), "
+            "and fix what fails.\n"
+            f"- {vcs}\n"
+            f"- End with a report of at most {lines} lines, in the language of the brief, under these headings:\n"
+            "  Result: done / partial / failed\n"
+            "  Changes: the files you changed or created\n"
+            "  Checks: what you ran, with the results\n"
+            "  Open issues: anything unverified or risky")
+
+
+def git_root(cwd):
+    """cwd 所在的 git 仓库根目录（往上找 .git），不是仓库返回 None。不起进程：没装开发者工具的 Mac 上一调 git 就弹窗。"""
+    p = Path(cwd).resolve()
+    for d in (p, *p.parents):
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def delegate_context(cwd=None):
+    """自动加在任务前面的一小段背景：当前目录；在 git 仓库里再加分支和 git status --short 的前 30 行。"""
+    cwd = cwd or os.getcwd()
+    lines = ["[codex-pool delegate] Context", f"cwd: {cwd}"]
+
+    def git(*args):
+        try:
+            p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=15,
+                               stdin=subprocess.DEVNULL, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return p.stdout if p.returncode == 0 else None
+
+    if git_root(cwd):
+        status = git("status", "--short")
+        if status is not None:
+            branch = (git("branch", "--show-current") or "").strip() or \
+                (git("rev-parse", "--short", "HEAD") or "").strip() or "?"
+            changed = status.splitlines()
+            lines += [f"git branch: {branch}", "git status --short:" + ("" if changed else " clean"), *changed[:30]]
+            if len(changed) > 30:
+                lines.append(f"... ({len(changed) - 30} more)")
+    return "\n".join(lines)
+
+
+def delegate_prompt(brief, cwd=None):
+    return f"{delegate_context(cwd)}\n\nTask:\n{brief.strip()}\n"
+
+
+def review_brief(brief, report, cwd=None):
+    how = ("run `git diff` (and `git status` for new files)" if git_root(cwd or os.getcwd())
+           else "look at the files named in its report")
+    return (f"Another delegate, on another seat, just worked on the task below. Review the changes it made for this "
+            f"task: {how}. Fix only clear bugs; don't refactor, restyle or redo the work. Report in at most "
+            f"{DELEGATE_REVIEW_LINES} lines.\n\nThe task:\n{brief.strip()}\n\nIts report:\n{report.strip()}")
+
+
+class DelegateLog:
+    """一次 delegate 的完整 stream-json（每次开跑前有一行 codex_pool 标记），边跑边写进 delegate-logs/；
+    顺便记下席位、会话、轮数、花费和被拒的权限。"""
+
+    def __init__(self):
+        DELEGATE_LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)  # 日志里是完整的对话和命令输出：只给自己看
+        self.stamp = time.strftime("%Y%m%d-%H%M%S")
+        self.part = DELEGATE_LOGS / f"{self.stamp}-{os.getpid()}.part"
+        self.f = open(os.open(self.part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w")
+        self.seat = self.session = None
+        self.runs, self.turns, self.cost, self.denials = 0, 0, 0.0, []
+
+    def __call__(self, line):
+        self.f.write(line if line.endswith("\n") else line + "\n")
+        self.f.flush()
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(ev, dict):
+            return
+        t = ev.get("type")
+        if t == "codex_pool":
+            self.seat, self.runs = ev.get("seat"), self.runs + 1
+        elif t == "system" and ev.get("subtype") == "init":
+            sid = ev.get("session_id")
+            if sid and sid != self.session:  # 一开始就打出来：万一被打断（调用方的工具超时），凭它 --resume
+                log(T(f"会话 {sid}（中途断了可以接着做：codex-pool delegate --resume {sid} \"…\"）",
+                      f"session {sid} (if this stops early: codex-pool delegate --resume {sid} \"…\")"))
+            self.session = sid or self.session
+        elif t == "result":
+            self.session = ev.get("session_id") or self.session
+            if isinstance(ev.get("num_turns"), int):
+                self.turns += ev["num_turns"]
+            if isinstance(ev.get("total_cost_usd"), (int, float)):
+                self.cost += ev["total_cost_usd"]
+            self.denials += [d for d in ev.get("permission_denials") or [] if isinstance(d, dict)]
+
+    def close(self):
+        """收尾：改名成 <时间>-<席位>.jsonl（重名就加 -2、-3…），只留最新的 DELEGATE_KEEP_LOGS 份。一次都没跑就不留。"""
+        self.f.close()
+        if not self.runs:
+            self.part.unlink(missing_ok=True)
+            return None
+        path, k = DELEGATE_LOGS / f"{self.stamp}-{self.seat}.jsonl", 1
+        while path.exists():
+            k += 1
+            path = DELEGATE_LOGS / f"{self.stamp}-{self.seat}-{k}.jsonl"
+        os.replace(self.part, path)
+        for old in sorted(DELEGATE_LOGS.glob("*.jsonl"))[:-DELEGATE_KEEP_LOGS]:
+            old.unlink(missing_ok=True)
+        for stale in DELEGATE_LOGS.glob("*.part"):  # 被打断的 delegate 留下的（正在跑的不到一天，不动）
+            with contextlib.suppress(OSError):
+                if stale.stat().st_mtime < time.time() - 86400:
+                    stale.unlink()
+        return path
+
+
+def clip_report(text):
+    lines = text.splitlines()
+    head = "\n".join(lines[:DELEGATE_MAX_LINES])
+    if len(lines) <= DELEGATE_MAX_LINES and len(head) <= DELEGATE_MAX_CHARS:
+        return head
+    return head[:DELEGATE_MAX_CHARS] + "\n" + T("…（报告太长，只打印了开头；全文在日志里）",
+                                               "… (report too long, only the start is shown; the full text is in the log)")
+
+
+def denial_text(d):
+    """被拒的那次调用：工具名 + 输入的前 80 个字左右。"""
+    inp = d.get("tool_input")
+    if isinstance(inp, dict):
+        inp = next((inp[k] for k in ("command", "file_path", "url", "pattern") if isinstance(inp.get(k), str)),
+                   None) or json.dumps(inp, ensure_ascii=False)
+    s = " ".join(str(inp if inp is not None else "").split())
+    return f"{d.get('tool_name') or '?'}: {s if len(s) <= 80 else s[:79] + '…'}"
+
+
+def delegate_once(args, prompt, force_seat=None, exclude=()):
+    """跑一个 delegate：完整输出进日志，stdout 只打印报告、一行汇总和被拒的权限。返回 (退出码, 最后的席位, 报告)。"""
+    t0, dlog, info, stopped = time.time(), DelegateLog(), {}, False
+    try:
+        rc = run_pool_claude([*args, "--", prompt], sink=dlog, emit=False, info=info, force_seat=force_seat,
+                             exclude=exclude)
+    except KeyboardInterrupt:  # Ctrl-C，或者 SIGTERM / SIGHUP（见 cmd_delegate）；claude 已经跟着停了
+        rc, stopped = 130, True
+    finally:
+        path = dlog.close()
+    report = str((info.get("result") or {}).get("result") or "").strip()
+    if report:
+        print(clip_report(report))
+    if stopped:
+        print(T("delegate 被打断了，任务没做完", "The delegate was interrupted before it finished"))
+    if path:
+        sid, mins = dlog.session or "?", (time.time() - t0) / 60
+        turns = str(dlog.turns) if dlog.turns else "?"
+        hint = f'codex-pool delegate --resume {sid} "{T("补充要求", "follow-up")}"'
+        print(T(f"[delegate] 席位 {dlog.seat} · {mins:.1f} 分钟 · {turns} 轮 · 折合 API 价 ${dlog.cost:.2f} · "
+                f"日志 {path} · 会话 {sid} · 接着做：{hint}",
+                f"[delegate] seat {dlog.seat} · {mins:.1f} min · {turns} turns · ${dlog.cost:.2f} API-equivalent · "
+                f"log {path} · session {sid} · follow up: {hint}"))
+        shown = list(dict.fromkeys(denial_text(d) for d in dlog.denials))  # 同一条被拒很多次只打印一次
+        for s in shown[:DELEGATE_MAX_DENIALS]:
+            print(T(f"被拒的权限：{s}", f"permission denied: {s}"))
+        if len(shown) > DELEGATE_MAX_DENIALS:
+            print(T(f"……还有 {len(shown) - DELEGATE_MAX_DENIALS} 条被拒的权限（见日志）",
+                    f"… and {len(shown) - DELEGATE_MAX_DENIALS} more permission denials (see the log)"))
+    sys.stdout.flush()
+    return rc, info.get("seat") or dlog.seat, report
+
+
+def cmd_delegate(a):
+    """delegate "任务"：在另一个 Claude 席位上把任务做完，只把短报告打印出来（完整过程在日志里）。"""
+    if os.environ.get(DELEGATE_ENV):
+        print(T("你已经是被委派的那一方（delegate）了：这个任务自己动手做", "You are already a delegate: do the task yourself"),
+              file=sys.stderr)
+        return 3
+    if a.brief_file:
+        try:
+            brief = Path(a.brief_file).expanduser().read_text()
+        except OSError as e:
+            sys.exit(T(f"读不了 {a.brief_file}：{e.strerror}", f"Can't read {a.brief_file}: {e.strerror}"))
+    elif a.brief == "-":
+        brief = sys.stdin.read()
+    else:
+        brief = a.brief or " ".join(a.codex_args)
+    if not brief.strip():
+        sys.exit(T('需要任务说明：delegate "..."、delegate - < brief.txt 或 --brief-file 文件',
+                   'Need a brief: delegate "...", delegate - < brief.txt, or --brief-file FILE'))
+    model = a.model or os.environ.get("CODEX_POOL_DELEGATE_MODEL") or "opus"
+    effort = a.effort or os.environ.get("CODEX_POOL_DELEGATE_EFFORT") or "max"
+    if effort not in DELEGATE_EFFORTS:
+        sys.exit(T(f"CODEX_POOL_DELEGATE_EFFORT={effort} 不对，可选：{'|'.join(DELEGATE_EFFORTS)}",
+                   f"CODEX_POOL_DELEGATE_EFFORT={effort} isn't valid; use one of {'|'.join(DELEGATE_EFFORTS)}"))
+    if a.seat:
+        with locked_state() as st:
+            if (st["seats"].get(a.seat) or {}).get("provider", CODEX) != CLAUDE:
+                sys.exit(T(f"没有叫 {a.seat} 的 Claude 席位", f"No Claude seat named {a.seat}"))
+    os.environ[DELEGATE_ENV] = "1"  # 被委派的 claude 继承它
+
+    def stop(signum, frame):  # 调用方的工具超时会发 SIGTERM：照 Ctrl-C 处理，claude 跟着停，日志收好尾，不留没人管的进程
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    base = ["-p", "--model", model, "--effort", effort, "--permission-mode", "acceptEdits",
+            "--allowedTools", "Bash", "--disallowedTools", *DELEGATE_DENY, *(() if a.allow_git else DELEGATE_DENY_GIT),
+            "--strict-mcp-config"]  # 不加载 MCP：发消息的连接器（Slack、邮件…）一个都没有
+    if a.add_dir:
+        base += ["--add-dir", *a.add_dir]
+    args = base + ["--append-system-prompt", delegate_system_prompt(DELEGATE_REPORT_LINES, a.allow_git)]
+    if a.resume:
+        args += ["--resume", a.resume]
+    rc, seat, report = delegate_once(args, delegate_prompt(brief), force_seat=a.seat)
+    if a.review and rc != 0:
+        print(T("任务没有成功，不复查", "The task didn't succeed, so there's no review"))
+    elif a.review:
+        print("\n" + T("── 复查（另一个席位）──", "── review (another seat) ──"))
+        with locked_state() as st:
+            other = pick_seat(st, time.time(), kind=CLAUDE, exclude=(seat,))
+        if not other:
+            print(T(f"除了 {seat} 没有别的 Claude 席位能用，跳过复查",
+                    f"No Claude seat other than {seat} is ready, so the review is skipped"))
+        else:
+            rargs = base + ["--append-system-prompt", delegate_system_prompt(DELEGATE_REVIEW_LINES, a.allow_git)]
+            delegate_once(rargs, delegate_prompt(review_brief(brief, report)), exclude=(seat,))
+    return rc
+
+
 # ---------------- 管理命令 ----------------
 
 def read_identity(name):
-    if provider(name) == CLAUDE:
-        acct = claude_account(name)
+    """席位登录的是哪个账号（见 identity_at）。"""
+    return identity_at(provider(name), seat_login_file(name))
+
+
+def identity_at(kind, p):
+    """登录文件 p（见 login_file）里是哪个账号：{"email", "plan", "workspace"}，没登录返回 None。只读文件，不起进程。"""
+    if kind == CLAUDE:
+        acct = read_claude_account(p)
         if not acct:
             return None
         return {"email": acct.get("emailAddress"),
                 "plan": (acct.get("organizationType") or "").replace("claude_", "") or None,
                 "workspace": (acct.get("organizationUuid") or "")[:8]}
-    p = seat_home(name) / "auth.json"
     if not p.exists():
         return None
     try:
@@ -2223,7 +2615,8 @@ def cmd_add(a):
     where = T("你平时的登录", "your usual login") if s.get("home") == "default" else str(seat_home(a.name))
     flags = (T("进池子", "pool") if s.get("pool", True) else T("不进池子", "no pool")) + " · " + \
             (T("预热", "prime") if s.get("prime", True) else T("不预热", "no prime")) + \
-            (T(" · 备用（其它席位都用不了时才用）", " · reserve (used only when no other seat is available)")
+            (T(f" · 备用（分数 ×{RESERVE_FACTOR:g}，5 小时窗口剩不到 {RESERVE_KEEP_5H}% 时留给你）",
+               f" · reserve (score ×{RESERVE_FACTOR:g}; kept for you while its 5h window has < {RESERVE_KEEP_5H}% left)")
              if s.get("reserve") else "")
     print(T(f"{'已添加' if new else '已更新'} {kind} 席位 {a.name}：{where}（{flags}）",
             f"{'Added' if new else 'Updated'} {kind} seat {a.name}: {where} ({flags})"))
@@ -2418,6 +2811,20 @@ def cmd_login(a):
     return rc
 
 
+def usual_reserve_note(st, kind, label):
+    """reserve-usual 开着时 status 表格下面的一行：你平时的登录是哪个账号，哪个席位因此自动当备用。"""
+    ident, spared = usual_identity(kind), usual_reserve_seats(st, kind)
+    if not ident:
+        return T(f"你平时的 {label} 登录：没登录，没有席位自动当备用",
+                 f"Your usual {label} login: not logged in, so no seat is kept in reserve for it")
+    who, names = ident.get("email") or "?", ", ".join(spared)
+    if not spared:
+        return T(f"你平时的 {label} 登录是 {who}：池子里没有这个账号，没有席位自动当备用",
+                 f"Your usual {label} login is {who}: no seat in the pool is on that account, so none is kept in reserve")
+    return T(f"你平时的 {label} 登录是 {who}：{names} 自动当备用",
+             f"Your usual {label} login is {who}: {names} {'is' if len(spared) == 1 else 'are'} kept in reserve")
+
+
 def cmd_status(a):
     with locked_state() as st:
         order, seats = list(st["order"]), dict(st["seats"])
@@ -2446,7 +2853,8 @@ def cmd_status(a):
                  [s["home"]] if s.get("home") else []) + \
                 ([] if s.get("pool", True) else [T("不进池子", "no pool")]) + \
                 ([] if s.get("prime", True) else [T("不预热", "no prime")]) + \
-                ([T("备用", "reserve")] if s.get("reserve") else [])
+                ([T("备用", "reserve")] if s.get("reserve") else
+                 [T("备用（跟随你平时的登录）", "reserve (your usual login)")] if usual_reserve(st, name) else [])
         print(f"{name:{nw}s} {kind:6s} {state:{24 if UI_LANG == 'zh' else 26}s} {who}"
               + (f"  ({' · '.join(notes)})" if notes else ""))
         if s.get("last_error") and not ok:
@@ -2460,6 +2868,9 @@ def cmd_status(a):
             print(f"{'':{nw}s} └ claude auth status: loggedIn={info.get('loggedIn')} {info.get('email') or ''}".rstrip())
         if ident and ident.get("email") and ident["email"] != "?":
             seen.setdefault((kind, ident["email"]), []).append(name)
+    for kind, label in ((CLAUDE, "Claude"), (CODEX, "Codex")):
+        if reserve_usual_on(st, kind):
+            print(usual_reserve_note(st, kind, label))
     for (_, email), names in seen.items():
         if len(names) > 1:
             print(T(f"⚠ {', '.join(names)} 登录的是同一个账号 {email}，它们共享同一份额度，等于没加席位",
@@ -2486,8 +2897,47 @@ def cmd_strategy(a):
         cur = st.get("strategy", "balance")
     print({"balance": T("balance：按额度平衡（每周剩余 ÷ 离重置时间，越大越先用）",
                         "balance: quota-balanced (weekly % left ÷ hours to the reset, highest first)"),
-           "order": T("order：按添加的顺序，永远先用第一个可用的",
-                      "order: the order seats were added in; always the first available seat")}[cur])
+           "order": T("order：按添加的顺序，永远先用第一个可用的（备用席位排在其它席位后面）",
+                      "order: the order seats were added in; always the first available seat (reserve seats "
+                      "after the others)")}[cur])
+
+
+RESERVE_USUAL_USAGE = "codex-pool reserve-usual [claude|codex] [on|off]"
+
+
+def reserve_usual_line(st, kind, label):
+    """reserve-usual 的一行：开没开、你平时的登录是哪个账号、哪些席位因此自动当备用（关着时：打开后会是哪些）。"""
+    ident = usual_identity(kind)
+    who = (ident.get("email") or "?") if ident else T("没登录", "not logged in")
+    names = ", ".join(usual_reserve_seats(st, kind)) or T("池子里没有", "none in the pool")
+    if reserve_usual_on(st, kind):
+        return T(f"{label}：开 · 你平时的登录：{who} · 自动当备用：{names}",
+                 f"{label}: on · your usual login: {who} · in reserve: {names}")
+    return T(f"{label}：关 · 你平时的登录：{who} · 打开后自动当备用：{names}",
+             f"{label}: off · your usual login: {who} · would be in reserve: {names}")
+
+
+def cmd_reserve_usual(a):
+    """reserve-usual [claude|codex] [on|off]：备用跟不跟随你平时的登录。不带参数：两种都看；只写种类：看这一种。"""
+    kind, mode = (a.kind or "").lower() or None, (a.mode or "").lower() or None
+    if kind in ("on", "off") and mode is None:
+        sys.exit(T(f"先写是哪一种席位：codex-pool reserve-usual claude {kind}（或 codex {kind}）",
+                   f"Say which kind of seat first: codex-pool reserve-usual claude {kind} (or codex {kind})"))
+    if kind not in (None, CLAUDE, CODEX):
+        sys.exit(T(f"没有 {a.kind} 这种席位：写 claude 或 codex（{RESERVE_USUAL_USAGE}）",
+                   f"Unknown kind of seat: {a.kind}. Use claude or codex ({RESERVE_USUAL_USAGE})"))
+    if mode not in (None, "on", "off"):
+        sys.exit(T(f"不认识 {a.mode}：写 on 打开、off 关掉（{RESERVE_USUAL_USAGE}）",
+                   f"Unknown setting: {a.mode}. Use on or off ({RESERVE_USUAL_USAGE})"))
+    with locked_state() as st:
+        if mode:
+            st.setdefault("reserve_usual", {})[kind] = mode == "on"
+    for k, label in ((CLAUDE, "Claude"), (CODEX, "Codex")):
+        if kind in (None, k):
+            print(reserve_usual_line(st, k, label))
+    if not mode:
+        print(T("打开 / 关掉：codex-pool reserve-usual claude|codex on|off",
+                "Turn it on / off: codex-pool reserve-usual claude|codex on|off"))
 
 
 def cmd_lang(a):
@@ -2528,9 +2978,12 @@ def main(argv=None):
     p.add_argument("--prime", action=argparse.BooleanOptionalAction, default=None,
                    help=T("给这个席位提前开始倒计时（默认开）", "start this seat's 5-hour windows early (default: on)"))
     p.add_argument("--reserve", action=argparse.BooleanOptionalAction, default=None,
-                   help=T("备用席位：只在同类的其它席位都用不了时才调度（比如你在 App 里要用的号；默认关）",
-                          "reserve seat: tasks go here only when no other seat of its kind is available "
-                          "(e.g. the account you use in an app; default: off)"))
+                   help=T(f"备用席位，护住它的 5 小时窗口（比如你在 App 里要用的号；默认关）：照样按额度平衡，分数 "
+                          f"×{RESERVE_FACTOR:g}；5 小时窗口剩不到 {RESERVE_KEEP_5H}%% 时留给你，同类的其它席位都用不了才用它",
+                          f"reserve seat that guards its 5-hour window (e.g. the account you use in an app; default: "
+                          f"off): it joins the balancing at ×{RESERVE_FACTOR:g}, and while that window has under "
+                          f"{RESERVE_KEEP_5H}%% left it's kept for you, used only when no other seat of its kind is "
+                          f"available"))
     p.add_argument("--no-share", action="store_true",
                    help=T("不用符号链接共用你 ~/.claude 或 ~/.codex 里的 CLAUDE.md / AGENTS.md、settings.json、skills 等",
                           "don't link CLAUDE.md / AGENTS.md, settings.json, skills etc. from your ~/.claude or ~/.codex"))
@@ -2600,6 +3053,29 @@ def main(argv=None):
     p.add_argument("mode", nargs="?", choices=["balance", "order"])
     p.set_defaults(fn=cmd_strategy)
 
+    p = sub.add_parser(
+        "reserve-usual",
+        help=T("备用跟随你平时的登录：和它同一个账号的席位自动当备用（默认关）",
+               "reserve follows your usual login: the seat on its account is kept in reserve (default: off)"),
+        description=T("打开后，这一类里和你平时的登录（~/.claude.json 或 ~/.codex/auth.json）是同一个账号的席位，"
+                      f"自动当备用席位，和 add --reserve 一样护住它的 5 小时窗口：照样按额度平衡，分数 ×{RESERVE_FACTOR:g}；"
+                      f"5 小时窗口剩不到 {RESERVE_KEEP_5H}% 时留给你，同类的其它席位都用不了才派任务给它。"
+                      "每个命令都会重新看一眼你平时的登录，"
+                      "所以它换了账号（比如你在 App 里切了号），备用也跟着换，不用再运行别的命令。"
+                      "手动设的 --reserve 照样有效。不带参数：看两种席位的设置。",
+                      "When on, any seat of that kind on the same account as your usual login (~/.claude.json or "
+                      "~/.codex/auth.json) counts as a reserve seat and, like add --reserve, guards its 5-hour "
+                      f"window: it joins the balancing at ×{RESERVE_FACTOR:g}, and while that window has under "
+                      f"{RESERVE_KEEP_5H}% left it gets tasks only when no other seat of its kind is available. "
+                      "Every command reads your usual login afresh, so when it switches accounts "
+                      "(say, you switch accounts in an app), the reserve follows with no other command. Seats you "
+                      "marked --reserve stay reserve. No arguments: show the setting for both kinds."))
+    p.add_argument("kind", nargs="?", metavar="claude|codex",
+                   help=T("哪一种席位；不写就两种都看", "which kind of seat; leave it out to see both"))
+    p.add_argument("mode", nargs="?", metavar="on|off",
+                   help=T("on 打开，off 关掉；不写就只看", "on or off; leave it out to just look"))
+    p.set_defaults(fn=cmd_reserve_usual)
+
     p = sub.add_parser("lang", help=T("查看 / 设置输出语言（默认跟随系统）", "show / set the output language (default: follow the system)"))
     p.add_argument("mode", nargs="?", choices=["auto", "zh", "en"])
     p.set_defaults(fn=cmd_lang)
@@ -2626,6 +3102,50 @@ def main(argv=None):
                                                                  "max attempts (default: 3 × number of seats)"))
     p.add_argument("--resume-prompt", default=DEFAULT_RESUME_PROMPT)
     p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser(
+        "delegate",
+        help=T("Claude 会话把一个大任务交给另一个 Claude 席位，只拿回一份短报告",
+               "hand a big task from a Claude session to another Claude seat; get back only a short report"),
+        description=T("在另一个 Claude 席位上把任务做完，stdout 只有最后的短报告和一行汇总（完整过程写进 "
+                      "$CODEX_POOL_ROOT/delegate-logs/），当前会话的额度和上下文几乎不花。选席位、撞线换号和 "
+                      "run --claude 一样。默认 --permission-mode acceptEdits，Bash 不用确认就能跑（好跑测试和构建），"
+                      "但 git push / commit / tag、gh、sudo、rm -rf、npm publish 这类发布或发消息的命令一律拒绝，"
+                      "也不加载 MCP。被委派的一方不能再委派（它带着 CODEX_POOL_DELEGATE=1，再调 delegate 会以退出码 3 "
+                      "拒绝）。退出码就是这个任务自己的（成功是 0）。大任务要跑一阵子，从 Claude 会话里调用时放到后台跑；"
+                      "会话 ID 一开始就打在 stderr 上，万一被打断（Ctrl-C 或 SIGTERM，退出码 130），用 --resume 接着做。",
+                      "Runs the task on another Claude seat. stdout gets only its short final report and one summary "
+                      "line (the full run goes to $CODEX_POOL_ROOT/delegate-logs/), so the calling session spends "
+                      "almost no quota or context on it. Seat choice and failover work as in run --claude. Defaults: "
+                      "--permission-mode acceptEdits, and Bash runs without asking (for tests and builds), except "
+                      "that git push / commit / tag, gh, sudo, rm -rf, npm publish and other publishing or messaging "
+                      "commands are always denied; no MCP servers are loaded. A delegate can't delegate again (it "
+                      "runs with CODEX_POOL_DELEGATE=1, and delegate then refuses with exit code 3). The exit code is "
+                      "the delegate's own (0 on success). A big task takes a while, so from a Claude session run it in "
+                      "the background; the session id goes to stderr as soon as it starts, and if it's interrupted "
+                      "(Ctrl-C or SIGTERM, exit code 130), --resume picks it up again."))
+    p.add_argument("brief", nargs="?", help=T("任务说明；写 - 表示从 stdin 读", "the brief; - reads it from stdin"))
+    p.add_argument("--brief-file", metavar=T("文件", "FILE"), help=T("从文件读任务说明", "read the brief from a file"))
+    p.add_argument("--seat", metavar=T("名字", "NAME"),
+                   help=T("就在这个 Claude 席位上开始（撞线后照常换号）", "start on this Claude seat (a limit still moves it on)"))
+    p.add_argument("--model", help=T("模型（默认 $CODEX_POOL_DELEGATE_MODEL，没设就是 opus）",
+                                     "model (default: $CODEX_POOL_DELEGATE_MODEL, else opus)"))
+    p.add_argument("--effort", choices=DELEGATE_EFFORTS,
+                   help=T("推理强度（默认 $CODEX_POOL_DELEGATE_EFFORT，没设就是 max）",
+                          "reasoning effort (default: $CODEX_POOL_DELEGATE_EFFORT, else max)"))
+    p.add_argument("--allow-git", action="store_true",
+                   help=T("允许 git commit / git tag（git push 和 gh 照样拒绝）", "allow git commit / git tag (git push and gh "
+                                                                          "stay denied)"))
+    p.add_argument("--add-dir", action="append", metavar=T("目录", "DIR"),
+                   help=T("再给它一个能用的目录（原样交给 claude，可以写多次）",
+                          "one more directory it may use (passed to claude; repeatable)"))
+    p.add_argument("--resume", metavar="ID", help=T("接着一个 delegate 会话做后续要求（尽量回到它原来的席位）",
+                                                    "continue a delegate session with a follow-up brief (on its seat "
+                                                    "when possible)"))
+    p.add_argument("--review", action="store_true",
+                   help=T("做完后在另一个席位上复查这次的改动，只修明显的 bug（默认不复查）",
+                          "afterwards, review the changes on a different seat and fix only clear bugs (default: off)"))
+    p.set_defaults(fn=cmd_delegate)
 
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["shim"]:

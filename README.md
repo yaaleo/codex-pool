@@ -36,10 +36,12 @@ Every feature works on its own, and the logins you already use can join as they 
 | Word | Meaning |
 |---|---|
 | **seat** | One account, Codex or Claude Code, with its own login folder: `~/.codex-pool/seats/NAME`, your usual `~/.codex` / `~/.claude` (`--home default`), or a folder you pick (`--home PATH`). |
+| **usual login** | The login your plain `codex` / `claude` commands use: `~/.codex`, and `~/.claude` (Claude Code keeps that account in `~/.claude.json`). A seat added with `--home default` *is* your usual login, on whichever account that is at the moment. |
 | **shim** | A small stand-in `codex` / `claude` command that sits in front of the real one on your `PATH`. It sends `codex exec` / `codex review` / `claude -p` through the pool and hands everything else to the real CLI untouched. |
 | **prime** | Starting a seat's idle 5-hour window early with one tiny request, so the window also refreshes earlier. |
 | **cooldown** | After hitting a limit, a seat sits out until its reset time (after a 429, for 2 minutes). `codex-pool reset` clears it by hand. |
-| **reserve seat** | A seat added with `--reserve`: it gets tasks only when no other seat of its kind is available. Good for the account you also use in the Claude or ChatGPT app. |
+| **reserve seat** | A seat whose 5-hour window the pool goes easy on: it takes part in the balancing at half its score, and while that window has under 50% left it's kept for you, used only when no other seat of its kind is available. One you added with `--reserve`, or, with `codex-pool reserve-usual` on, whichever seat is on the same account as your usual login. Good for the account you also use in the Claude or ChatGPT app. |
+| **delegate** | A Claude seat doing a task that another Claude session handed it with `codex-pool delegate`; only its short report goes back. |
 
 ## ✨ What it does
 
@@ -48,7 +50,8 @@ Every feature works on its own, and the logins you already use can join as they 
 | 🔁 **Fail over, keep going** | On a usage limit, the seat cools down until its **real** reset time (a 429 cools it down for 2 minutes). The session moves to the next seat and the task continues there with `resume`, so nothing starts over (a `codex review` simply runs again). Works for `codex exec` / `codex review` and `claude -p`. |
 | 💬 **Claude Code, interactively** | `codex-pool claude` starts Claude Code on the Claude account with the most quota to spare. Hit a limit mid-chat? Exit, run `codex-pool claude -c`, and the **same conversation** continues on another account. |
 | ⚖️ **Quota-aware balancing** | Seats are scored *weekly % left ÷ hours until the weekly reset*. **Quota that's about to expire gets used first**, so your accounts drain together instead of one running empty early. |
-| 🛟 **A reserve seat for your apps** | Make the account you also use in the Claude or ChatGPT app a reserve seat (`--reserve`). Tasks reach it only when no other seat of its kind is available, so the app keeps its quota. |
+| 🛟 **A reserve seat for your apps** | Make the account you also use in the Claude or ChatGPT app a reserve seat (`--reserve`). The pool still draws on its weekly quota before that expires, less eagerly than on other seats, and once its 5-hour window is under 50% it leaves the seat alone unless no other seat of its kind is available, so you keep room to work in the app. Or let the reserve follow your usual login (`codex-pool reserve-usual claude on`): whichever seat is on the same account as your usual login becomes the reserve seat, even after you switch accounts. |
+| 📨 **Hand off big tasks** | In a Claude session (the desktop app, say), `codex-pool delegate "brief"` has another Claude seat do the work, failing over like any pooled task, and prints only its short report, so the session that asked spends next to nothing. Publishing commands like `git push` are always denied. |
 | 🪄 **Invisible to you and your agents** | With the shims installed, `codex exec` / `codex review` and `claude -p` go through the pool, while everything else (the interactive TUIs, `login`, `mcp`…) passes straight to the real CLI. Scripts and agents that call them get the pool for free. |
 | ⏰ **Start the clock early** | If a seat's 5-hour window hasn't started yet, codex-pool sends it one tiny request (`Reply with exactly: OK`) so the countdown starts. Codex seats are checked with a **free** quota query first, so running windows are never touched. Claude has no free query, so a Claude seat is pinged once its last known window has ended. |
 | 🌙 **On time, lid closed** | With the optional wake schedule, the Mac wakes at 6:00, 12:00 and 17:00 even with the lid closed: the screen stays dark, it's awake for about 45 seconds, then it goes back to sleep. Scheduled priming pauses from 22:00 to 6:00. |
@@ -127,7 +130,8 @@ codex-pool login claude2                      # no browser pops up: paste the li
 Repeat the last two lines for every extra account ([login tips](#-logging-in-seats)). Then:
 - run `codex-pool claude` instead of `claude`: Claude Code opens on the account with the most quota to spare;
 - hit a limit mid-chat? Quit, then run `codex-pool claude -c`: the same conversation continues on another account;
-- `claude -p "…"` (scripts and agents) fails over on its own.
+- `claude -p "…"` (scripts and agents) fails over on its own;
+- in a Claude session, `codex-pool delegate "…"` hands a big task to another account and brings back only a short report ([details](#-delegating-from-a-claude-session)).
 
 ### 🧵 D. All of it
 
@@ -142,7 +146,18 @@ codex-pool add claude2 --claude && codex-pool login claude2   # one more Claude 
 
 Only the two `wake/` scripts need `sudo`; run `install.sh` and every `codex-pool` command as yourself.
 
-There's no limit on seats of either kind. Each seat can switch pieces off: `--no-pool` (never route tasks to it), `--no-prime` (never prime it) or `--reserve` (use it only when no other seat of its kind is available). For example, `codex-pool add me --reserve` if you also use that account in the Claude app. Turn them back with `--pool`, `--prime` and `--no-reserve`.
+There's no limit on seats of either kind. Each seat can switch pieces off: `--no-pool` (never route tasks to it), `--no-prime` (never prime it) or `--reserve` (go easy on its 5-hour window; details under *Picking a seat* below). For example, `codex-pool add me --reserve` if you also use that account in the Claude app. Turn them back with `--pool`, `--prime` and `--no-reserve`.
+
+> 🔀 **Switch accounts in the Claude or ChatGPT app?** Then give every account a seat of its own instead of using `--home default`. A `--home default` seat *is* your usual login, so when that switches accounts, the seat switches with it: it can turn into a second seat for an account that already has one, while your old account drops out of the pool. Let the pool go easy on whichever account your usual login is on:
+>
+> ```bash
+> codex-pool remove me                    # drops only the pool's record; your usual login stays logged in
+> codex-pool add claude1 --claude         # a seat for each account that doesn't have one yet,
+> codex-pool login claude1                # signed in from a private window
+> codex-pool reserve-usual claude on      # for Codex seats: codex-pool reserve-usual codex on
+> ```
+>
+> From then on, the seat on the same account as your usual login is a reserve seat, and when you switch accounts the reserve moves with it, no command needed. `codex-pool status` shows which seat that is.
 
 **3. Check that it works**
 
@@ -184,12 +199,14 @@ Each seat should be a different account. A login binds whichever account the bro
 | `codex-pool init NAME… [--config-from FILE]` | Shortcut: add several Codex seats at once. `--config-from` makes FILE the `config.toml` all Codex seats share |
 | `codex-pool login NAME [--device-auth] [--open-browser]` | Log a seat in ([tips](#-logging-in-seats)). `--device-auth`: Codex, sign in with a one-time code. `--open-browser`: Claude, let the browser open by itself |
 | `codex-pool remove NAME [--delete-login]` | Take a seat out of the pool. `--delete-login` also deletes its folder (logging a Claude seat out first), but never a folder of yours from `--home` |
-| `codex-pool status [--check]` | Accounts, cooldowns, disabled seats; warns if one account is logged into two seats. `--check` also asks `codex login status` / `claude auth status` |
+| `codex-pool status [--check]` | Accounts, cooldowns, disabled and reserve seats; warns if one account is logged into two seats. With `reserve-usual` on, also says which account your usual login is on. `--check` also asks `codex login status` / `claude auth status` |
 | `codex-pool limits [NAME…] [--no-sync]` | Quota for every seat and who gets the next task. Codex: read live from the backend (free, starts no window), and cooldowns are corrected to match (`--no-sync` only looks). Claude: the latest snapshot |
 | `codex-pool claude [--seat NAME] [claude args]` | Claude Code on the Claude seat with the most quota to spare (`--seat` picks one yourself). `-c` / `-r ID` bring the conversation along from whichever seat has it |
 | `codex-pool run [--claude] [--wait] "task" [-- extra args]` | Run one task on the pool without installing a shim (`-` reads the task from stdin) |
+| `codex-pool delegate [--review] [--resume ID] [--seat NAME] "brief"` | From a Claude session: another Claude seat does the task and only its short report comes back ([details](#-delegating-from-a-claude-session)). It edits files and runs Bash without asking, except publishing commands (`git push`, `gh`, …) |
 | `codex-pool prime [NAME…] [--dry-run] [--force] [--no-claude]` | Start idle 5-hour windows now. `--dry-run` only says what it would do; `--force` sends even if a window is already running |
 | `codex-pool strategy [balance\|order]` | Seat selection: quota-balanced (default) or the order seats were added in |
+| `codex-pool reserve-usual [claude\|codex] [on\|off]` | Reserve follows your usual login: when it's on for a kind, any seat of that kind on the same account as your usual login is a reserve seat (details under *Picking a seat* below). Off by default. Without `on` / `off` it only shows: the setting, which account your usual login is on, and which seat that keeps in reserve |
 | `codex-pool lang [auto\|zh\|en]` | Output language: follow the system (default), or pin Chinese / English |
 | `codex-pool reset [NAME…]` | Clear cooldown / disabled flags |
 
@@ -215,6 +232,8 @@ Options combine (`sh install.sh --shim --claude-shim --prime`), and running it a
 | `CODEX_POOL_LANG` | `zh` or `en`: overrides the output language |
 | `CODEX_POOL_BYPASS` | `1`: the shims hand everything straight to the real CLI (e.g. `CODEX_POOL_BYPASS=1 codex exec …`) |
 | `CODEX_POOL_NO_CLIPBOARD` | `1`: Claude logins leave your clipboard alone (the link is still printed) |
+| `CODEX_POOL_DELEGATE_MODEL` / `CODEX_POOL_DELEGATE_EFFORT` | The model and effort `delegate` uses (default `opus` / `max`); `--model` / `--effort` override them per call |
+| `CODEX_POOL_DELEGATE` | Set to `1` for a delegate's Claude session; `codex-pool delegate` refuses to run while it's set |
 
 The scheduled job doesn't read your shell profile: `sh install.sh --prime` records your `PATH` and `CODEX_POOL_ROOT` for it, plus `CODEX_BIN` / `CLAUDE_BIN` if they're set when you run it.
 
@@ -234,10 +253,28 @@ A few extra rules:
 - A seat with less than 15% left in its 5-hour window moves to the back, so tasks aren't forced to switch seats mid-run.
 - When scores are close, it sticks with the last seat: fewer switches, warmer cache.
 - `resume` prefers the seat that owns the session, unless that seat is nearly out (under 15% of its 5-hour window or 5% of its week).
-- **Reserve seats come last of all.** They're picked only when no other seat of their kind is available (cooling down, disabled or logged out). A session that lives on a reserve seat moves to another seat when you resume it. Reserve seats are still primed, and `limits` lists them last in its priority line, marked `(reserve)`.
-- `codex-pool strategy order` ignores the score and takes the first available seat in the order you added them instead.
+- `codex-pool strategy order` ignores the score and takes the first available seat in the order you added them instead, reserve seats after the others.
 - Cooldowns: a usage limit benches the seat until its real reset time. When the error doesn't say, a Codex seat asks the backend and waits 1 hour if that fails too; a Claude seat can't ask, so it waits 1 hour straight away (`run --limit-cooldown`). A 429 benches the seat for 2 minutes (`run --rate-cooldown`). An expired login disables the seat until you log in again.
 - Codex quota is re-read at most every 10 minutes (the query is free and takes about a second). Claude has no free query, so Claude snapshots come from every prime and every pooled task, plus the exact reset time Claude Code writes into a transcript when an interactive session hits a limit.
+
+### 🛟 Reserve seats: easy on the 5-hour window
+
+A reserve seat's weekly quota expires like any other, so it still takes part in the balancing, at half its score:
+
+```
+reserve seat's score = weekly % left ÷ hours until the weekly reset × 0.5
+```
+
+What it guards is its 5-hour window, the part you notice first when you use the account yourself. While its last known 5-hour window has under 50% left, the seat is **kept for you**: it gets tasks only when no other seat of its kind is available (cooling down, disabled or logged out), and a session on it moves to another seat when you resume it. A window with no reading yet counts as fine, and one past its reset time as full. For example, with R a reserve seat and A from the table above:
+
+| Seat | Weekly left | Resets in | 5-hour left | Score | |
+|---|---|---|---|---|---|
+| R | 90% | 3 hours | 80% | 30 × 0.5 = **15.00** | ← goes first: most of its week would go to waste |
+| A | 60% | 1 day | 70% | 2.50 | |
+
+Once R's 5-hour window drops under 50%, A gets the tasks until R's window resets. `limits` shows the halved score in its priority line, `R 15.00 (reserve ×0.5)`, and while R is kept, `Claude reserve seat R kept for you: 5h 40% < 50%`. Reserve seats are primed like any other.
+
+**Reserve can follow your usual login.** After `codex-pool reserve-usual claude on` (or `codex`), any pooled seat on the same account as your usual login counts as a reserve seat too, on top of the ones you marked `--reserve`. Accounts are compared by email, read from `~/.claude.json` / `~/.codex/auth.json` just as for a `--home default` seat, so such a seat always matches; a login that isn't there, or has no readable email, matches nothing. Every command reads your usual login afresh, so when you switch accounts the reserve moves to the matching seat by itself. `status` marks these seats `reserve (your usual login)` and adds a line saying which account your usual login is on and which seat it keeps in reserve.
 
 ## 🧳 What a seat shares with your usual setup
 
@@ -262,6 +299,48 @@ Every seat keeps its own login, history and sessions, but picks up your usual co
 - **`claude -p` fails over mid-task.** On a usage limit the transcript is copied to the next seat and the task continues there with `--resume`. Text, `json` and `stream-json` output all work; with `stream-json` you see every attempt's events and exactly one final `result`. With `--no-session-persistence` there's no transcript to carry over, so the task starts again on the next seat.
 - **Interactive sessions switch accounts when you restart them.** The TUI is yours, so codex-pool never hijacks it mid-chat. When an account runs dry, quit and run `codex-pool claude -c`: the limit is read from the transcript, that seat cools down, and the conversation continues on the next account.
 - **The shim is conservative.** Only `claude -p` with text input is pooled. Interactive `claude`, subcommands, `--help`, and `--input-format stream-json` (which can't be replayed) go straight to the real CLI.
+
+## 📨 Delegating from a Claude session
+
+Every reply in a Claude session re-reads the whole conversation, so a big task done inside a long conversation burns through the quota of the account that session is on, often the one you also use in the app. `codex-pool delegate` lets the session hand the task to another Claude seat and get back only a short report:
+
+```bash
+codex-pool delegate "Add input validation to src/parser.py and cover it with tests"
+codex-pool delegate --brief-file brief.md     # a long brief (or: codex-pool delegate - < brief.md)
+codex-pool delegate --review "Replace the hand-written CSV parsing with the csv module"
+codex-pool delegate --resume 3f2c9a1e-… "Also update the README"
+```
+
+- **The seat is picked like any pooled task's:** balancing, reserve seats, and failover with the session carried over when a seat hits a limit. `--seat NAME` starts on a seat you choose.
+- **stdout gets only the delegate's final report**, at most 25 lines under *Result* (done / partial / failed), *Changes*, *Checks* and *Open issues*, then one summary line, then any permission it was denied:
+
+  ```
+  [delegate] seat claude2 · 6.4 min · 31 turns · $2.87 API-equivalent · log ~/.codex-pool/delegate-logs/20261205-141502-claude2.jsonl · session 3f2c9a1e-… · follow up: codex-pool delegate --resume 3f2c9a1e-… "follow-up"
+  permission denied: Bash: git push origin main
+  ```
+
+  The full run, every tool call with its output, is in `~/.codex-pool/delegate-logs/` (readable only by you; the newest 50 runs are kept). `[pool …]` lines go to stderr. The cost is what Claude Code reports the run would cost on the API; on a subscription it comes out of the seat's quota instead. A report over 60 lines is cut short on stdout, never in the log.
+- **The brief gets a short header:** the current folder and, in a git repo, the branch and the first 30 lines of `git status --short`. The delegate is told that it works for another Claude session, that it must do the task itself and check its own work (running the tests if there are any), that it must not commit, push or publish, and how to write the report.
+- **`--resume ID`** sends a follow-up to the same delegate session, on its seat when that seat is available. **`--review`** has a second delegate, on a different seat, review the changes afterwards (`git diff` in a repo, otherwise the files the report names), fix only clear bugs and report in at most 15 lines; if no other seat is ready, it says so and skips the review. No review by default.
+- **Model and effort:** `opus` at `max` effort, unless you set `CODEX_POOL_DELEGATE_MODEL` / `CODEX_POOL_DELEGATE_EFFORT` or pass `--model` / `--effort` (`low`, `medium`, `high`, `xhigh` or `max`).
+- **Start it in the background.** A big task takes a while, and Claude Code's Bash tool stops a foreground command after 2 minutes by default. The session id goes to stderr as soon as the delegate starts. If it's interrupted anyway (Ctrl-C, or the SIGTERM a timeout sends), its Claude Code stops too, the log is kept, and `--resume ID` picks the work up again.
+- **The exit code is the delegate's own:** 0 when it finished, 75 when every Claude seat is cooling down, 130 when it was interrupted.
+
+**What a delegate may do without asking.** It runs with `--permission-mode acceptEdits`: it edits files and **runs Bash commands without asking you**, so tests and builds run unattended. The only exceptions are commands that publish, send or escalate, which are always denied: `git push`, `git commit`, `git tag`, `gh`, `sudo`, `rm -rf`, `npm` / `yarn` / `pnpm` / `cargo publish`, `twine upload`, `gem push`, `docker push`, `osascript`, `mail` / `sendmail`. `--allow-git` lifts only the `git commit` / `git tag` denial; `--add-dir DIR` gives it one more folder to work in. It's started with `--strict-mcp-config` and no MCP config, so your MCP servers (Slack, mail and the like) aren't loaded. These are Claude Code permission rules matched against the start of a command, not a sandbox (`git -C repo push`, or a script that pushes, would get through), so delegate only in folders where you'd let Claude Code work unattended, and read the diff before you commit.
+
+**A delegate can't delegate.** It runs with `CODEX_POOL_DELEGATE=1`, and `codex-pool delegate` refuses to start when that's set (exit code 3).
+
+**What it costs the calling session:** roughly *the number of its own replies × the size of its context*, since every reply re-reads the whole conversation. A delegated task adds one command and one short report, however long the delegate works. So keep the calling conversation short (one brief, one report, follow-ups through `--resume`), open the log only when the report says something went wrong, and don't have the calling session re-review the work by default. For a risky change, `--review` spends another seat's quota instead of the caller's.
+
+**A suggested rule for your `CLAUDE.md`:**
+
+```markdown
+- For a big, self-contained task (many files, long test or debug loops), run `codex-pool delegate "brief"` in the background (long briefs: `--brief-file FILE`) instead of doing it here.
+- Write the brief for someone with no context: the goal, the files involved, the constraints, and how to check it's done.
+- Read only the report it prints; open the log it names only if the report says partial or failed.
+- Follow up with `codex-pool delegate --resume ID "…"`. Don't redo or re-review its work; add `--review` only for risky changes.
+- If CODEX_POOL_DELEGATE is set, you are the delegate: never delegate, do the task yourself.
+```
 
 ## ⏰ Priming and the wake schedule
 
@@ -318,7 +397,7 @@ Uninstalling never deletes the folder you cloned. Remove it yourself when you're
 
 ## 🛠 How it was built
 
-This project grew step by step out of one long conversation with [Claude Code](https://claude.com/claude-code). Every stage is preserved in the commit history and tags (`v0.1` → `v2.0.1`), including the wrong turn along the way (early commit messages are in Chinese):
+This project grew step by step out of one long conversation with [Claude Code](https://claude.com/claude-code). Every stage is preserved in the commit history and tags (`v0.1` → `v2.0.2`), including the wrong turn along the way (early commit messages are in Chinese):
 
 | Version | What changed |
 |---|---|
@@ -339,6 +418,7 @@ This project grew step by step out of one long conversation with [Claude Code](h
 | v1.1 | Bilingual output: English or Chinese, following the system language (`codex-pool lang` to pin) |
 | v2.0 | **Generalized.** Any number of Codex *and* Claude Code seats; every feature usable on its own (`add` / `remove`, `--home default`, `--no-pool`, `--no-prime`); Claude pooling: `claude -p` failover with session handoff, the `codex-pool claude` launcher with `-c` across accounts, the claude shim. 1.x state upgrades automatically |
 | v2.0.1 | **Safer logins, reserve seats, fewer setup surprises.** Claude logins no longer open your everyday browser: the link goes to the clipboard and the terminal for a private window (`--open-browser` keeps the old way). Logging a seat into an account another seat already uses warns right away, and logging in again clears the old account's quota, cooldown and prime schedule. `add --reserve` keeps a seat for when no other seat is available, e.g. the account you use in the apps, and changing an existing seat with `add` no longer needs `--claude`. New Codex seats inherit `~/.codex/config.toml` and link `AGENTS.md`, prompts, skills and rules; Claude seats also link `keybindings.json` and `plugins/`. The scheduled job records your `PATH` (and `CODEX_BIN` / `CLAUDE_BIN` / `CODEX_POOL_ROOT`), and a missing codex / claude is reported as such instead of as "offline" / "not logged in". The codex shim, like the claude shim, now falls back to `~/.codex-pool/bin` when `~/.local/bin` holds your own CLI; `uninstall.sh --purge` logs out the Claude seats it created; the wake scripts' comments point to the right paths |
+| v2.0.2 | **Reserve seats guard their 5-hour window; reserve can follow your usual login; Claude sessions can delegate.** A reserve seat now takes part in the balancing at half its score, so its weekly quota doesn't just expire unused, and is kept for you only while its 5-hour window has under 50% left (it's still the last resort when no other seat is available); `limits` shows it as `(reserve ×0.5)` or says why it's kept. The new `codex-pool reserve-usual claude\|codex on` (off by default) makes whichever seat is on the same account as your usual login a reserve seat, read afresh by every command, so switching accounts moves the reserve with no other command; seats marked `--reserve` stay reserve. `status` marks these seats `reserve (your usual login)` and says which account your usual login is on. The README now recommends one seat per account, not `--home default`, if you switch accounts in the Claude or ChatGPT app. The new `codex-pool delegate "brief"` lets a Claude session hand a big task to another Claude seat and get back only a short report and a summary line (the full run is logged in `delegate-logs/`); it fails over like any pooled task, takes follow-ups with `--resume`, can have a second seat review the changes (`--review`), always denies publishing commands such as `git push`, and can't be nested |
 
 ## ❓ FAQ
 
@@ -363,7 +443,7 @@ No. If that file isn't ours, the shim goes to `~/.codex-pool/bin/` instead, and 
 <details>
 <summary><b>Can I keep using one of these accounts in the Claude or ChatGPT app?</b></summary>
 
-Yes. Make its seat a reserve seat (`codex-pool add NAME --reserve`): the pool only sends it tasks when no other seat of its kind is available, and it's still primed. codex-pool never changes which account the desktop apps themselves use.
+Yes. Make its seat a reserve seat (`codex-pool add NAME --reserve`): the pool still draws on its weekly quota, less eagerly than on other seats, and while its 5-hour window has under 50% left it's kept for you, used only when no other seat of its kind is available. It's still primed. If you switch accounts in the app, run `codex-pool reserve-usual claude on` (or `codex`) instead, and give every account its own seat rather than using `--home default` ([how](#-quick-start), under step 2): the reserve then follows your usual login to whichever account it's on. codex-pool never changes which account the desktop apps themselves use.
 </details>
 
 <details>

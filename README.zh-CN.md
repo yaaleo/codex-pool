@@ -35,10 +35,12 @@ codex-pool 把这三件事都自动化了，Codex 和 Claude Code 账号想加�
 | 说法 | 意思 |
 |---|---|
 | **席位**（seat） | 一个账号（Codex 或 Claude Code），有自己的登录目录：默认是 `~/.codex-pool/seats/名字`；用 `--home default` 就是你平时的 `~/.codex` / `~/.claude`；也可以用 `--home 路径` 自己指定。 |
+| **你平时的登录**（usual login） | 平常直接运行 `codex` / `claude` 时用的登录：`~/.codex`，以及 `~/.claude`（Claude Code 把这个账号记在 `~/.claude.json` 里）。用 `--home default` 加的席位就是你平时的登录本身：它此刻登着哪个账号，这个席位就是哪个账号。 |
 | **替身命令**（shim） | 放在 `PATH` 里、排在真命令前面的一个小小的 `codex` / `claude`。它把 `codex exec` / `codex review` / `claude -p` 交给池子，其他用法原样转给真正的命令行。 |
 | **预热（提前开始倒计时）**（prime） | 给还没开始计时的 5 小时窗口发一个极小的请求，让它现在就开始倒计时，也就能更早刷新。 |
 | **冷却**（cooldown） | 席位撞线后先歇着，直到它的重置时间（429 限流只歇 2 分钟）。`codex-pool reset` 可以手动清掉。 |
-| **备用席位**（reserve seat） | 用 `--reserve` 设的席位：同类的其它席位都用不了时，任务才会派给它。适合你在 Claude 或 ChatGPT App 里也要用的那个号。 |
+| **备用席位**（reserve seat） | 池子会省着用它 5 小时窗口的席位：照样参加按额度平衡，只是分数打五折；5 小时窗口剩不到 50% 时就留给你，同类的其它席位都用不了才用它。可以是你用 `--reserve` 设的；也可以打开 `codex-pool reserve-usual`，让和你平时的登录同一个账号的那个席位自动当备用。适合你在 Claude 或 ChatGPT App 里也要用的那个号。 |
+| **被委派的一方**（delegate） | 另一个 Claude 会话用 `codex-pool delegate` 把任务交过来、在某个 Claude 席位上干活的那一方；交回去的只有一份短报告。 |
 
 ## ✨ 它能做什么
 
@@ -47,7 +49,8 @@ codex-pool 把这三件事都自动化了，Codex 和 Claude Code 账号想加�
 | 🔁 **自动换号，接着跑** | 撞到用量上限，这个席位就冷却到**真实**的重置时间（429 限流只冷却 2 分钟）。会话记录搬到下一个席位，用 `resume` 接着跑，不用从头再来（`codex review` 则是直接重跑一遍）。`codex exec` / `codex review` 和 `claude -p` 都支持。 |
 | 💬 **交互式 Claude Code** | `codex-pool claude` 在额度最宽裕的 Claude 账号上启动 Claude Code。聊到一半撞线了？退出，运行 `codex-pool claude -c`，**同一段对话**就在另一个账号上接着聊。 |
 | ⚖️ **按额度平衡** | 每个席位的分数 = 每周剩余% ÷ 离每周重置还有几小时。**用不完就会作废的额度先用**，几个号一起往下走，不会出现一个号先被用空的情况。 |
-| 🛟 **给 App 留一个号** | 你在 Claude 或 ChatGPT App 里也要用的那个号，可以设成备用席位（`--reserve`）：只有同类的其它席位都用不了时，任务才会派给它，App 的额度就留给你自己。 |
+| 🛟 **给 App 留一个号** | 你在 Claude 或 ChatGPT App 里也要用的那个号，可以设成备用席位（`--reserve`）：池子照样会趁它的每周额度过期前用一些，只是没有别的席位那么积极；5 小时窗口剩不到 50% 时，除非同类的其它席位都用不了，池子就不碰它，你在 App 里还有余量可用。也可以让备用跟随你平时的登录（`codex-pool reserve-usual claude on`）：哪个席位和你平时的登录是同一个账号，哪个就自动当备用，切换账号后也跟着换。 |
+| 📨 **大任务交出去做** | 在 Claude 会话里（比如桌面 App），`codex-pool delegate "任务说明"` 让另一个 Claude 席位把活干完（撞线照样换号），只打印它的短报告，发起的那个会话几乎不花额度。`git push` 这类发布命令一律拒绝。 |
 | 🪄 **对你和 AI 都透明** | 装上替身命令后，`codex exec` / `codex review` 和 `claude -p` 自动走池子，其他用法（交互界面、`login`、`mcp`……）原样交给真正的命令行。调用它们的脚本和 AI 也会自动用上池子。 |
 | ⏰ **提前开始倒计时** | 给 5 小时窗口还没开始计时的席位发一个极小的请求（`Reply with exactly: OK`），让倒计时开始。Codex 席位会先**免费**查一下额度，已经在计时的窗口绝不打扰；Claude 没有免费的查询接口，所以要等它上一个已知的窗口结束了，才去 ping 一下。 |
 | 🌙 **合上盖子也准点** | 装上可选的定时唤醒后，合着盖子的 Mac 也会在每天 6:00、12:00、17:00 醒来：屏幕不亮，大约醒 45 秒，干完活再睡回去。22:00 到 6:00 定时预热暂停。 |
@@ -126,7 +129,8 @@ codex-pool login claude2                      # 不会弹浏览器：把它给�
 每多一个账号，就把最后两行再做一遍（[登录注意事项](#-给席位登录)）。之后：
 - 用 `codex-pool claude` 代替 `claude`：Claude Code 会在额度最宽裕的账号上打开；
 - 聊到一半撞线了？退出，再运行 `codex-pool claude -c`：同一段对话在另一个账号上接着聊；
-- `claude -p "…"`（脚本、AI 调用）撞线时会自己换号。
+- `claude -p "…"`（脚本、AI 调用）撞线时会自己换号；
+- 在 Claude 会话里，`codex-pool delegate "…"` 把大任务交给另一个账号去做，只拿回一份短报告（[详见](#-从-claude-会话委派任务)）。
 
 ### 🧵 D. 全都要
 
@@ -141,7 +145,18 @@ codex-pool add claude2 --claude && codex-pool login claude2   # 再加一个 Cla
 
 只有 `wake/` 里的两个脚本要 `sudo`；`install.sh` 和所有 `codex-pool` 命令都用你自己的身份运行，别加 `sudo`。
 
-两种席位都不限个数。每个席位还能单独关掉某些功能：`--no-pool`（任务永远不派给它）、`--no-prime`（永远不预热它），或者 `--reserve`（同类的其它席位都用不了时才用它）。比如 `me` 这个号你在 Claude App 里也要用，就运行 `codex-pool add me --reserve`。想改回来：`--pool`、`--prime`、`--no-reserve`。
+两种席位都不限个数。每个席位还能单独关掉某些功能：`--no-pool`（任务永远不派给它）、`--no-prime`（永远不预热它），或者 `--reserve`（省着用它的 5 小时窗口，详见下面的「选席位」）。比如 `me` 这个号你在 Claude App 里也要用，就运行 `codex-pool add me --reserve`。想改回来：`--pool`、`--prime`、`--no-reserve`。
+
+> 🔀 **你会在 Claude 或 ChatGPT App 里切换账号？** 那就给每个账号单独加一个席位，别用 `--home default`。`--home default` 的席位就是你平时的登录本身，你平时的登录换了账号，它也跟着换：可能变成另一个已经有席位的账号的重复席位，原来那个账号反而从池子里掉了出去。改成让池子自动把你平时的登录所在的那个账号当备用：
+>
+> ```bash
+> codex-pool remove me                    # 只删掉池子里的记录，你平时的登录不会被登出
+> codex-pool add claude1 --claude         # 还没有席位的账号，各加一个席位，
+> codex-pool login claude1                # 在无痕窗口里登录
+> codex-pool reserve-usual claude on      # Codex 席位：codex-pool reserve-usual codex on
+> ```
+>
+> 之后，和你平时的登录同一个账号的那个席位会自动当备用；你再切换账号，备用也跟着换，不用运行任何命令。`codex-pool status` 会告诉你现在是哪个席位。
 
 **3. 确认它在工作**
 
@@ -183,12 +198,14 @@ codex-pool limits    # 每个席位的额度，以及下一个任务派给谁
 | `codex-pool init 名字… [--config-from 文件]` | 快捷方式：一次添加几个 Codex 席位。`--config-from` 把这个文件当作所有 Codex 席位共用的 `config.toml` |
 | `codex-pool login 名字 [--device-auth] [--open-browser]` | 给席位登录（[注意事项](#-给席位登录)）。`--device-auth`：Codex 席位凭一次性代码登录。`--open-browser`：Claude 席位让浏览器自己打开 |
 | `codex-pool remove 名字 [--delete-login]` | 从池子里去掉一个席位。`--delete-login` 连它的目录一起删（Claude 席位会先登出），但用 `--home` 指定的你自己的目录绝不会删 |
-| `codex-pool status [--check]` | 账号、冷却、禁用状态；同一个账号登了两个席位会提醒。`--check` 再用 `codex login status` / `claude auth status` 核对一遍 |
+| `codex-pool status [--check]` | 账号、冷却、禁用和备用状态；同一个账号登了两个席位会提醒。打开了 `reserve-usual` 的话，还会说你平时的登录现在是哪个账号。`--check` 再用 `codex login status` / `claude auth status` 核对一遍 |
 | `codex-pool limits [名字…] [--no-sync]` | 各席位额度，以及下一个任务给谁。Codex：从后端实时读取（免费，不会让窗口开始计时），并据此校正冷却状态（`--no-sync` 只看不改）；Claude：最近一次的快照 |
 | `codex-pool claude [--seat 名字] [claude 参数]` | 在额度最宽裕的 Claude 席位上启动 Claude Code（`--seat` 自己指定）。`-c` / `-r 会话ID` 会把对话从它所在的席位带过来 |
 | `codex-pool run [--claude] [--wait] "任务" [-- 额外参数]` | 不装替身命令时，直接在池子上跑一个任务（任务写 `-` 表示从 stdin 读） |
+| `codex-pool delegate [--review] [--resume 会话ID] [--seat 名字] "任务说明"` | 在 Claude 会话里用：另一个 Claude 席位把任务做完，只交回一份短报告（[详见](#-从-claude-会话委派任务)）。它改文件、跑 Bash 都不问你，但发布类命令（`git push`、`gh`……）一律拒绝 |
 | `codex-pool prime [名字…] [--dry-run] [--force] [--no-claude]` | 马上预热还没开始计时的 5 小时窗口。`--dry-run` 只说会做什么；`--force` 窗口已经在计时也照样发 |
 | `codex-pool strategy [balance\|order]` | 选席位的规则：按额度平衡（默认）/ 按添加顺序 |
+| `codex-pool reserve-usual [claude\|codex] [on\|off]` | 备用跟随你平时的登录：对某一类席位打开后，这一类里和你平时的登录同一个账号的席位自动当备用（详见下面的「选席位」）。默认关。不写 `on` / `off` 就只看：开没开、你平时的登录是哪个账号、哪个席位因此当备用 |
 | `codex-pool lang [auto\|zh\|en]` | 输出语言：跟随系统（默认），或固定中文 / 英文 |
 | `codex-pool reset [名字…]` | 清除冷却 / 禁用标记 |
 
@@ -214,6 +231,8 @@ codex-pool limits    # 每个席位的额度，以及下一个任务派给谁
 | `CODEX_POOL_LANG` | `zh` 或 `en`：指定输出语言 |
 | `CODEX_POOL_BYPASS` | `1`：替身命令把一切原样交给真正的命令行（比如 `CODEX_POOL_BYPASS=1 codex exec …`） |
 | `CODEX_POOL_NO_CLIPBOARD` | `1`：Claude 登录时不碰剪贴板（链接照样打印出来） |
+| `CODEX_POOL_DELEGATE_MODEL` / `CODEX_POOL_DELEGATE_EFFORT` | `delegate` 默认用的模型和推理强度（不设就是 `opus` / `max`）；每次可以用 `--model` / `--effort` 覆盖 |
+| `CODEX_POOL_DELEGATE` | 被委派的 Claude 会话带着它（`=1`）；设了它，`codex-pool delegate` 拒绝运行 |
 
 定时任务不会读你的 shell 配置文件：`sh install.sh --prime` 会替它记下你的 `PATH` 和 `CODEX_POOL_ROOT`；运行时设了 `CODEX_BIN` / `CLAUDE_BIN` 的话，也会一起记下。
 
@@ -233,10 +252,28 @@ codex-pool limits    # 每个席位的额度，以及下一个任务派给谁
 - 5 小时窗口剩不到 15% 的往后放，免得任务跑到一半被迫换号；
 - 分数只差一点时，接着用上一个席位，不来回切换，缓存更热；
 - `resume` 优先回到会话原来的席位，除非那个席位快见底了（5 小时窗口不到 15%，或者每周不到 5%）；
-- **备用席位排在最后。** 只有同类的其它席位都用不了（冷却中、被禁用、没登录）时才轮到它；放在备用席位上的会话，接着跑时会搬到别的席位。备用席位照样预热，`limits` 的优先级那一行里它排在最后，标着 `（备用）`；
-- `codex-pool strategy order` 不看分数，改成按添加顺序用第一个能用的席位；
+- `codex-pool strategy order` 不看分数，改成按添加顺序用第一个能用的席位，备用席位排在其它席位后面；
 - 冷却：撞到用量上限，席位歇到真实的重置时间。报错里没写时间的，Codex 席位会去问后端，问不到就歇 1 小时；Claude 席位没法问，直接歇 1 小时（`run --limit-cooldown`）。429 限流歇 2 分钟（`run --rate-cooldown`）。登录失效的席位会被禁用，重新登录后恢复；
 - Codex 额度最多每 10 分钟重新查一次（查询免费，约 1 秒）。Claude 没有免费的查询接口，它的额度快照来自每次预热、每个走池子的任务，以及交互式会话撞线时 Claude Code 写进会话记录的准确恢复时间。
+
+### 🛟 备用席位：省着用 5 小时窗口
+
+备用席位的每周额度一样会过期作废，所以它照样参加按额度平衡，只是分数打五折：
+
+```
+备用席位的分数 = 每周剩余% ÷ 离每周重置还有几小时 × 0.5
+```
+
+它护的是 5 小时窗口，也就是你自己用这个号时最先感觉到的那部分。最近一次知道的 5 小时窗口剩不到 50% 时，这个席位就**留给你**：只有同类的其它席位都用不了（冷却中、被禁用、没登录）时才派任务给它，放在它上面的会话，接着跑时会搬到别的席位。还没有读数的窗口当作够用，过了重置时间的当作满的。举个例子，R 是备用席位，A 就是上表里的 A：
+
+| 席位 | 每周剩余 | 离重置 | 5 小时剩余 | 分数 | |
+|---|---|---|---|---|---|
+| R | 90% | 3 小时 | 80% | 30 × 0.5 = **15.00** | ← 先用：这周的额度大半眼看就要作废 |
+| A | 60% | 1 天 | 70% | 2.50 | |
+
+R 的 5 小时窗口降到 50% 以下后，任务改派给 A，直到 R 的窗口重置。`limits` 的优先级那一行会写出打折后的分数 `R 15.00（备用 ×0.5）`；R 留给你的时候则显示 `Claude 备用席位 R 留给你：5小时剩 40% < 50%`。备用席位和其他席位一样预热。
+
+**备用可以跟随你平时的登录。** 运行 `codex-pool reserve-usual claude on`（或 `codex`）之后，进池子的席位里，和你平时的登录同一个账号的也算备用席位，你用 `--reserve` 设的照样算。比的是邮箱，从 `~/.claude.json` / `~/.codex/auth.json` 读，读法和 `--home default` 的席位一样，所以这种席位总能对上；没登录、或者读不出邮箱的登录，谁都对不上。每个命令都会重新读一次你平时的登录，所以你切换账号后，备用会自动换到对得上的那个席位。`status` 会把这些席位标成 `备用（跟随你平时的登录）`，并多打一行，说明你平时的登录是哪个账号、哪个席位因此当备用。
 
 ## 🧳 席位和你平时的配置共用什么
 
@@ -261,6 +298,48 @@ codex-pool limits    # 每个席位的额度，以及下一个任务派给谁
 - **`claude -p` 任务中途换号。** 撞到用量上限时，会话记录复制到下一个席位，用 `--resume` 接着跑。text、`json`、`stream-json` 三种输出都支持；用 `stream-json` 时能看到每一次尝试的事件，最后只有一个 `result`。加了 `--no-session-persistence` 就没有会话记录可搬，任务会在下一个席位上从头再跑。
 - **交互式会话在重新启动时换号。** 交互界面是你在用的，codex-pool 绝不在聊天中途插手。某个号用完了，就退出，运行 `codex-pool claude -c`：它会从会话记录里读到撞线信息，让那个席位冷却，然后在下一个账号上接着这段对话。
 - **替身命令很保守。** 只有文字输入的 `claude -p` 会走池子。交互式 `claude`、子命令、`--help`，以及没法重放的 `--input-format stream-json`，都原样交给真正的命令行。
+
+## 📨 从 Claude 会话委派任务
+
+Claude 会话每回一句话都要把整段对话重读一遍，所以在一段长对话里做一个大任务，额度花得很快，花的还是这个会话所在的账号（常常就是你在 App 里用的那个号）。`codex-pool delegate` 让这个会话把任务交给另一个 Claude 席位去做，自己只拿回一份短报告：
+
+```bash
+codex-pool delegate "给 src/parser.py 加上输入校验，并补上测试"
+codex-pool delegate --brief-file brief.md     # 任务说明很长时（或者：codex-pool delegate - < brief.md）
+codex-pool delegate --review "把手写的 CSV 解析换成 csv 模块"
+codex-pool delegate --resume 3f2c9a1e-… "README 也更新一下"
+```
+
+- **选席位和普通的池子任务一样：** 按额度平衡、照顾备用席位，撞线了就把会话搬到下一个席位接着做。`--seat 名字` 指定从哪个席位开始。
+- **stdout 只有它最后的报告**：最多 25 行，分成 *Result*（done / partial / failed）、*Changes*、*Checks*、*Open issues* 四段；然后是一行汇总，再往下是它被拒的权限（如果有）：
+
+  ```
+  [delegate] 席位 claude2 · 6.4 分钟 · 31 轮 · 折合 API 价 $2.87 · 日志 ~/.codex-pool/delegate-logs/20261205-141502-claude2.jsonl · 会话 3f2c9a1e-… · 接着做：codex-pool delegate --resume 3f2c9a1e-… "补充要求"
+  被拒的权限：Bash: git push origin main
+  ```
+
+  完整过程（每一次工具调用和它的输出）都在 `~/.codex-pool/delegate-logs/` 里（只有你自己能读，保留最新的 50 份），`[pool …]` 开头的行在 stderr。费用是 Claude Code 报告的、按 API 价折算的数字；用订阅的话，花的是这个席位的额度而不是钱。报告超过 60 行时，stdout 上只打印开头，日志里是全文。
+- **任务前面会自动加一小段背景：** 当前目录；在 git 仓库里再加上分支和 `git status --short` 的前 30 行。它还会被告知：它是替另一个 Claude 会话干活的；任务要自己做，做完自己检查（有测试就跑测试）；不能 commit、push 或发布；最后的报告怎么写。
+- **`--resume 会话ID`** 在同一个 delegate 会话里接着提要求，那个席位能用就回到那个席位。**`--review`** 在做完后让另一个席位上的第二个 delegate 复查这次的改动（仓库里看 `git diff`，不是仓库就看报告里提到的文件），只修明显的 bug，报告不超过 15 行；没有别的席位能用，就说一声、跳过复查。默认不复查。
+- **模型和推理强度：** 默认 `opus`、`max`；可以用 `CODEX_POOL_DELEGATE_MODEL` / `CODEX_POOL_DELEGATE_EFFORT` 改默认值，或者每次用 `--model` / `--effort`（`low`、`medium`、`high`、`xhigh`、`max`）指定。
+- **放到后台跑。** 大任务要跑一阵子，而 Claude Code 的 Bash 工具默认 2 分钟就会停掉前台命令。delegate 一开始就把会话 ID 打到 stderr 上；万一还是被打断（Ctrl-C，或者超时发来的 SIGTERM），它的 Claude Code 也会一起停下，日志照样留着，用 `--resume 会话ID` 就能接着做。
+- **退出码就是这个任务自己的：** 做完是 0，所有 Claude 席位都在冷却是 75，被打断是 130。
+
+**delegate 不用问你就能做什么。** 它用 `--permission-mode acceptEdits` 运行：改文件、**跑 Bash 命令都不会问你**，测试和构建可以无人值守地跑完。例外只有发布、发消息和提权的命令，一律拒绝：`git push`、`git commit`、`git tag`、`gh`、`sudo`、`rm -rf`、`npm` / `yarn` / `pnpm` / `cargo publish`、`twine upload`、`gem push`、`docker push`、`osascript`、`mail` / `sendmail`。`--allow-git` 只放开 `git commit` / `git tag`；`--add-dir 目录` 再给它一个能用的目录。它带着 `--strict-mcp-config` 启动、又不给 MCP 配置，所以你配置的 MCP 服务器（Slack、邮件之类）一个都不加载。这些是按命令开头匹配的 Claude Code 权限规则，不是沙箱（`git -C 仓库 push`、或者一个会 push 的脚本，就拦不住），所以只在你放心让 Claude Code 无人值守干活的目录里委派，commit 之前看一遍 diff。
+
+**被委派的一方不能再委派。** 它带着 `CODEX_POOL_DELEGATE=1` 运行，这个变量在的时候，`codex-pool delegate` 拒绝启动（退出码 3）。
+
+**调用方会话要花多少：** 大约是 *它自己回复的次数 × 它的上下文大小*，因为每回一句话都要把整段对话重读一遍。委派一个任务只给它添一条命令和一份短报告，不管 delegate 干了多久。所以调用方的对话要短（一份任务说明、一份报告，后续要求用 `--resume`），报告说出了问题才去翻日志，默认也别让调用方自己再复查一遍。改动有风险时用 `--review`，它花的是另一个席位的额度，不是调用方的。
+
+**建议写进 `CLAUDE.md` 的规则：**
+
+```markdown
+- 大而独立的任务（改很多文件、要反复跑测试或调试），在后台运行 `codex-pool delegate "任务说明"`（说明很长就用 `--brief-file 文件`），不要在这里自己做。
+- 任务说明要写得让完全不了解背景的人也能做：目标、涉及的文件、限制条件、怎么验证做完了。
+- 只读它打印的报告；报告说 partial 或 failed 时，才去看它给的日志。
+- 后续要求用 `codex-pool delegate --resume 会话ID "…"`。别重做或复查它的工作；只有改动有风险时才加 `--review`。
+- 如果设了 CODEX_POOL_DELEGATE，你就是被委派的那一方：绝不再委派，自己把任务做完。
+```
 
 ## ⏰ 预热和定时唤醒
 
@@ -317,7 +396,7 @@ codex-pool limits    # 每个席位的额度，以及下一个任务派给谁
 
 ## 🛠 开发历程
 
-这个项目是在一次和 [Claude Code](https://claude.com/claude-code) 的长对话里，一步步迭代出来的。每个阶段都保留在提交历史和 tag 里（`v0.1` 到 `v2.0.1`），包括中途走错的那一步：
+这个项目是在一次和 [Claude Code](https://claude.com/claude-code) 的长对话里，一步步迭代出来的。每个阶段都保留在提交历史和 tag 里（`v0.1` 到 `v2.0.2`），包括中途走错的那一步：
 
 | 版本 | 做了什么 |
 |---|---|
@@ -338,6 +417,7 @@ codex-pool limits    # 每个席位的额度，以及下一个任务派给谁
 | v1.1 | 中英双语输出：跟随系统语言，`codex-pool lang` 可以固定 |
 | v2.0 | **通用化**：Codex 和 Claude Code 席位都不限个数；每个功能都能单独用（`add` / `remove`、`--home default`、`--no-pool`、`--no-prime`）；Claude 也能组池：`claude -p` 撞线换号并交接会话、`codex-pool claude` 启动器（`-c` 跨账号接着聊）、claude 替身命令。1.x 的状态自动升级 |
 | v2.0.1 | **登录更安全、备用席位、少踩安装的坑**：Claude 登录不再打开你平时用的浏览器，登录链接放进剪贴板、打印在终端里，粘贴到无痕窗口登录（`--open-browser` 保留老做法）；登录的账号已经被别的席位用着时当场提醒；重新登录会清掉旧账号的额度缓存、冷却和预热安排。`add --reserve`：备用席位，其它席位都用不了时才用，适合 App 里也要用的号；用 `add` 改已有的席位也不用再写 `--claude`。新的 Codex 席位继承 `~/.codex/config.toml`，并链接 `AGENTS.md`、prompts、skills、rules；Claude 席位还会链接 `keybindings.json` 和 `plugins/`。定时任务记下你的 `PATH`（以及 `CODEX_BIN` / `CLAUDE_BIN` / `CODEX_POOL_ROOT`），找不到 codex / claude 时直说，不再误报成"没联网"或"没登录"。codex 替身命令也和 claude 替身命令一样：`~/.local/bin` 里是你自己的命令行工具时，改装到 `~/.codex-pool/bin`；`uninstall.sh --purge` 会登出它创建的 Claude 席位；唤醒脚本注释里的路径改对了 |
+| v2.0.2 | **备用席位改成护住 5 小时窗口；备用可以跟随你平时的登录；Claude 会话可以委派任务**：备用席位现在也参加按额度平衡，分数打五折，每周额度不至于白白作废；只在 5 小时窗口剩不到 50% 时留给你（其它席位都用不了时照样用它）；`limits` 标出 `（备用 ×0.5）`，或者说明为什么留给你。新命令 `codex-pool reserve-usual claude\|codex on`（默认关）让和你平时的登录同一个账号的席位自动当备用，每个命令都重新读一次，所以切换账号后备用自动跟着换，不用再运行别的命令；用 `--reserve` 设的照样是备用。`status` 把这些席位标成 `备用（跟随你平时的登录）`，并说明你平时的登录现在是哪个账号。README 里新增一条建议：会在 Claude 或 ChatGPT App 里切换账号的话，每个账号单独一个席位，别用 `--home default`。新命令 `codex-pool delegate "任务说明"` 让 Claude 会话把大任务交给另一个 Claude 席位，只拿回一份短报告和一行汇总（完整过程记在 `delegate-logs/` 里）；撞线照样换号，`--resume` 接着提要求，`--review` 让另一个席位复查改动，`git push` 这类发布命令一律拒绝，也不能层层委派 |
 
 ## ❓ 常见问题
 
@@ -362,7 +442,7 @@ codex-pool limits    # 每个席位的额度，以及下一个任务派给谁
 <details>
 <summary><b>其中一个账号我还要在 Claude 或 ChatGPT App 里用，行吗？</b></summary>
 
-行。把它的席位设成备用席位（`codex-pool add 名字 --reserve`）：同类的其它席位都用不了时，池子才会把任务派给它，预热照常。codex-pool 从不改变桌面 App 自己用哪个账号。
+行。把它的席位设成备用席位（`codex-pool add 名字 --reserve`）：池子照样会用它的每周额度，只是没有别的席位那么积极；它的 5 小时窗口剩不到 50% 时就留给你，同类的其它席位都用不了才派任务给它。预热照常。如果你会在 App 里切换账号，就改用 `codex-pool reserve-usual claude on`（或 `codex`），并且给每个账号单独加席位、别用 `--home default`（[怎么做](#-快速开始)，在第 2 步下面）：备用会跟着你平时的登录，换到它正在用的那个账号。codex-pool 从不改变桌面 App 自己用哪个账号。
 </details>
 
 <details>
