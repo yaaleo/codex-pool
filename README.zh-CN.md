@@ -47,6 +47,7 @@ codex-pool 把这三件事都自动化了，Codex 和 Claude Code 账号想加�
 | 功能 | 说明 |
 |---|---|
 | 🔁 **自动换号，接着跑** | 撞到用量上限，这个席位就冷却到**真实**的重置时间（429 限流只冷却 2 分钟）。会话记录搬到下一个席位，用 `resume` 接着跑，不用从头再来（`codex review` 则是直接重跑一遍）。`codex exec` / `codex review` 和 `claude -p` 都支持。 |
+| 🚦 **模型满了？先等，再换一家** | "Selected model is at capacity"、Claude 的 529 Overloaded 不是你的额度用完了，所以不冷却任何席位：同一个席位重试约 5 分钟，resume 同一个会话。还满？Codex 的任务交给 Claude 席位，Claude 的任务交给 Codex 席位，只带一份精简的交接说明，权限只会更严（[详见](#-模型满了先重试再交给另一家)）。 |
 | 💬 **交互式 Claude Code** | `codex-pool claude` 在额度最宽裕的 Claude 账号上启动 Claude Code。聊到一半撞线了？退出，运行 `codex-pool claude -c`，**同一段对话**就在另一个账号上接着聊。 |
 | ⚖️ **按额度平衡** | 每个席位的分数 = 每周剩余% ÷ 离每周重置还有几小时。**用不完就会作废的额度先用**，几个号一起往下走，不会出现一个号先被用空的情况。 |
 | 🛟 **给 App 留一个号** | 你在 Claude 或 ChatGPT App 里也要用的那个号，可以设成备用席位（`--reserve`）：池子照样会趁它的每周额度过期前用一些，只是没有别的席位那么积极；5 小时窗口剩不到 50% 时，除非同类的其它席位都用不了，池子就不碰它，你在 App 里还有余量可用。也可以让备用跟随你平时的登录（`codex-pool reserve-usual claude on`）：哪个席位和你平时的登录是同一个账号，哪个就自动当备用，切换账号后也跟着换。 |
@@ -68,6 +69,9 @@ flowchart TD
     P -->|"撞到上限 / 429"| C["席位 A 冷却到<br/>真实重置时间<br/>（429 限流：2 分钟）"]
     C -->|"会话记录复制过去，resume"| Q["席位 B 把任务跑完"]
     Q --> D
+    P -->|"模型满了"| B["席位 A 重试约 5 分钟，<br/>同一个会话"]
+    B -->|"还满"| H["另一家的席位接着做<br/>（Codex ↔ Claude）"]
+    H --> D
 ```
 
 定时预热任务：
@@ -206,6 +210,7 @@ codex-pool limits    # 每个席位的额度，以及下一个任务派给谁
 | `codex-pool prime [名字…] [--dry-run] [--force] [--no-claude]` | 马上预热还没开始计时的 5 小时窗口。`--dry-run` 只说会做什么；`--force` 窗口已经在计时也照样发 |
 | `codex-pool strategy [balance\|order]` | 选席位的规则：按额度平衡（默认）/ 按添加顺序 |
 | `codex-pool reserve-usual [claude\|codex] [on\|off]` | 备用跟随你平时的登录：对某一类席位打开后，这一类里和你平时的登录同一个账号的席位自动当备用（详见下面的「选席位」）。默认关。不写 `on` / `off` 就只看：开没开、你平时的登录是哪个账号、哪个席位因此当备用 |
+| `codex-pool fallback [codex\|claude] [on\|off\|顺序]` | 模型一直满时，任务交不交给另一家（[详见](#-模型满了先重试再交给另一家)）。默认开；`off` 让这一家的任务只重试；也可以写交给哪几家（逗号隔开）。不写 `on` / `off` 就只看设置 |
 | `codex-pool lang [auto\|zh\|en]` | 输出语言：跟随系统（默认），或固定中文 / 英文 |
 | `codex-pool reset [名字…]` | 清除冷却 / 禁用标记 |
 
@@ -233,6 +238,10 @@ codex-pool limits    # 每个席位的额度，以及下一个任务派给谁
 | `CODEX_POOL_NO_CLIPBOARD` | `1`：Claude 登录时不碰剪贴板（链接照样打印出来） |
 | `CODEX_POOL_DELEGATE_MODEL` / `CODEX_POOL_DELEGATE_EFFORT` | `delegate` 默认用的模型和推理强度（不设就是 `opus` / `max`）；每次可以用 `--model` / `--effort` 覆盖 |
 | `CODEX_POOL_DELEGATE` | 被委派的 Claude 会话带着它（`=1`）；设了它，`codex-pool delegate` 拒绝运行 |
+| `CODEX_POOL_BUSY_WAITS` | 模型满了时，每次重试前等几秒，逗号隔开（默认 `30,60,90,120`） |
+| `CODEX_POOL_NO_FALLBACK` | `1`：模型一直满也只重试，不交给另一家 |
+| `CODEX_POOL_FALLBACK_CLAUDE_MODEL` | Claude 席位接手 Codex 任务时用的模型（默认 `opus`） |
+| `CODEX_POOL_HANDOFF` | 接力过来的任务（和它起的命令）带着它；这样的任务不会再往下交 |
 
 定时任务不会读你的 shell 配置文件：`sh install.sh --prime` 会替它记下你的 `PATH` 和 `CODEX_POOL_ROOT`；运行时设了 `CODEX_BIN` / `CLAUDE_BIN` 的话，也会一起记下。
 
@@ -324,6 +333,7 @@ codex-pool delegate --resume 3f2c9a1e-… "README 也更新一下"
 - **模型和推理强度：** 默认 `opus`、`max`；可以用 `CODEX_POOL_DELEGATE_MODEL` / `CODEX_POOL_DELEGATE_EFFORT` 改默认值，或者每次用 `--model` / `--effort`（`low`、`medium`、`high`、`xhigh`、`max`）指定。
 - **放到后台跑。** 大任务要跑一阵子，而 Claude Code 的 Bash 工具默认 2 分钟就会停掉前台命令。delegate 一开始就把会话 ID 打到 stderr 上；万一还是被打断（Ctrl-C，或者超时发来的 SIGTERM），它的 Claude Code 也会一起停下，日志照样留着，用 `--resume 会话ID` 就能接着做。
 - **退出码就是这个任务自己的：** 做完是 0，所有 Claude 席位都在冷却是 75，被打断是 130。
+- **Claude 的模型一直满的话，** 由一个 Codex 席位在 `workspace-write` 沙箱里接着做，报告格式不变，汇总下面多一行说明（[详见](#-模型满了先重试再交给另一家)）。
 
 **delegate 不用问你就能做什么。** 它用 `--permission-mode acceptEdits` 运行：改文件、**跑 Bash 命令都不会问你**，测试和构建可以无人值守地跑完。例外只有发布、发消息和提权的命令，一律拒绝：`git push`、`git commit`、`git tag`、`gh`、`sudo`、`rm -rf`、`npm` / `yarn` / `pnpm` / `cargo publish`、`twine upload`、`gem push`、`docker push`、`osascript`、`mail` / `sendmail`。`--allow-git` 只放开 `git commit` / `git tag`；`--add-dir 目录` 再给它一个能用的目录。它带着 `--strict-mcp-config` 启动、又不给 MCP 配置，所以你配置的 MCP 服务器（Slack、邮件之类）一个都不加载。这些是按命令开头匹配的 Claude Code 权限规则，不是沙箱（`git -C 仓库 push`、或者一个会 push 的脚本，就拦不住），所以只在你放心让 Claude Code 无人值守干活的目录里委派，commit 之前看一遍 diff。
 
@@ -340,6 +350,33 @@ codex-pool delegate --resume 3f2c9a1e-… "README 也更新一下"
 - 后续要求用 `codex-pool delegate --resume 会话ID "…"`。别重做或复查它的工作；只有改动有风险时才加 `--review`。
 - 如果设了 CODEX_POOL_DELEGATE，你就是被委派的那一方：绝不再委派，自己把任务做完。
 ```
+
+## 🚦 模型满了：先重试，再交给另一家
+
+有时是服务商那边满了。Codex 可能说 "Selected model is at capacity" 或 "Flex capacity unavailable."，Claude 可能报 `API Error: 529 … Overloaded`。任务会留在同一个席位重试，席位不会进入冷却。
+
+- **同一个席位、同一个模型、同一个会话。** 隔 30、60、90、120 秒各重试一次（一共约 5 分钟），resume 原来的会话接着做。模型满了绝不算"resume 失败"，所以不会丢掉会话从头重跑。模型满了之后再 resume，如果因为别的原因没成功（比如 Codex 不能 resume `--worktree` 的会话），任务就停下，日志写明保留下来的会话。
+- **还满，就交给另一家。** Codex 的任务（`codex exec`、`codex review`、`codex-pool run`）交给 Claude 席位，用 `opus`；Claude 的任务（`claude -p`、`run --claude`、`delegate`）交给 Codex 席位，用它的默认模型。席位照常挑；那一家没有能用的席位（没加、没登录、都在冷却），任务就失败，日志里写明原因。推理强度跟着带过去（Codex 的 `ultra` 对应 Claude 的 `max`）。
+- **只带一份精简的交接说明，不带整段对话。** 会话跨不了公司，接手方只拿到：原任务、一行交接原因、最后一条助手消息（最多 2000 字）、当前目录、分支、`git status --short` 和 `git diff --stat`，再加一句：先检查工作区，从中断的地方接着做，做完的步骤别重做。
+- **只交一次，不来回。** 同一个任务每家最多接一次。接手方那边也满，就再试两次（隔 30、60 秒），然后任务失败，日志写明两家都满了，输出和不交接时一样。
+- **输出和原来的工具一样。** `codex exec` 在 stdout 打印最终回复，也写进 `-o` 的文件；`claude -p` 照样是 text 或 `json`（`json` 的字段照旧，另加一个 `codex_pool_handoff`，写明接手的席位和会话）；delegate 照样打印报告，再加一行说明谁接手了。退出码是接手方的，成功还是出错也看接手方。
+- **有些任务只重试。** 包括要求 JSON 事件流（`codex exec --json`、`claude -p --output-format stream-json`）或固定输出格式（`--output-schema`、`--json-schema`）的任务、在 Codex 管理的 worktree 或远程 app server 上跑的 Codex 任务（`--worktree`、`--remote`）、使用 `--worktree` / `-w` 的 Claude 任务、带着接手方守不住的限制的 Claude 任务（`--restricted`、`--settings`、`--agent`、`--max-turns`、`--max-budget-usd`），以及只给了自定义说明的 `codex review`。日志会写明原因。delegate 复查交给 Codex 时，还必须有未参与实现的席位。
+
+**权限只会更严：**
+
+| 原来的任务 | 接手方拿到的 |
+|---|---|
+| Codex，只读沙箱，或者没写沙箱 | Claude，只有 `Read`、`Grep`、`Glob`；Codex 开了实时联网搜索（`--search` 或 `web_search="live"`，`cached` 不算）才加 `WebSearch` / `WebFetch` |
+| Codex，`workspace-write`、`danger-full-access` 或 `--dangerously-bypass-approvals-and-sandbox` | Claude，只有 `Read`、`Grep`、`Glob`、`Edit`、`Write`，以 `acceptEdits` 将写入限制在工作目录和 `--add-dir`。原任务开了实时联网搜索才加联网工具 |
+| Claude，`acceptEdits` 或 `bypassPermissions` 且未指定工具选项，或者 delegate | Codex，`--sandbox workspace-write` |
+| Claude，指定了工具选项的非 delegate 任务 | 原任务允许不受工具规则限制地读文件时，Codex 用 `--sandbox read-only`。否则只重试 |
+| Claude，其它模式 | Codex，`--sandbox read-only` |
+
+Claude 接手方禁用 Bash 和用户、项目钩子。它会在报告里列出需要验证的项目（例如测试），由调用方运行。Codex 接手方跳过席位的用户配置，避免加载继承的 MCP 服务器。原任务未开联网时，显式关闭 Codex 联网搜索。两边都会保留不持久化会话的设置。Claude 任务只看命令行参数：Claude 设置文件里的权限规则和钩子不会带给接手的 Codex。
+
+`-C` 和 `--add-dir` 跟着带过去。源任务的沙箱模式如果只写在 `config.toml`，交接时按只读算。交给 Claude 的 `codex review --uncommitted` 分开提供暂存区和工作区 diff，以及全仓库的未跟踪文件清单。清单太长时会注明省略数量。`--base X` 取 `git diff X...HEAD`，`--commit SHA` 取 `git show SHA`。
+
+**改设置或关掉：** `codex-pool fallback` 看设置，`codex-pool fallback codex off`（或 `claude off`）让这一家的任务只重试，`on` 再打开。`CODEX_POOL_NO_FALLBACK=1` 只关这一条命令，`CODEX_POOL_BUSY_WAITS="10,20"` 改重试间隔，`CODEX_POOL_FALLBACK_CLAUDE_MODEL=sonnet` 改 Claude 席位接手时用的模型。
 
 ## ⏰ 预热和定时唤醒
 
@@ -396,7 +433,7 @@ codex-pool delegate --resume 3f2c9a1e-… "README 也更新一下"
 
 ## 🛠 开发历程
 
-这个项目是在一次和 [Claude Code](https://claude.com/claude-code) 的长对话里，一步步迭代出来的。每个阶段都保留在提交历史和 tag 里（`v0.1` 到 `v2.0.2`），包括中途走错的那一步：
+这个项目是在一次和 [Claude Code](https://claude.com/claude-code) 的长对话里，一步步迭代出来的。每个阶段都保留在提交历史和 tag 里（`v0.1` 到 `v2.1.0`），包括中途走错的那一步：
 
 | 版本 | 做了什么 |
 |---|---|
@@ -418,6 +455,7 @@ codex-pool delegate --resume 3f2c9a1e-… "README 也更新一下"
 | v2.0 | **通用化**：Codex 和 Claude Code 席位都不限个数；每个功能都能单独用（`add` / `remove`、`--home default`、`--no-pool`、`--no-prime`）；Claude 也能组池：`claude -p` 撞线换号并交接会话、`codex-pool claude` 启动器（`-c` 跨账号接着聊）、claude 替身命令。1.x 的状态自动升级 |
 | v2.0.1 | **登录更安全、备用席位、少踩安装的坑**：Claude 登录不再打开你平时用的浏览器，登录链接放进剪贴板、打印在终端里，粘贴到无痕窗口登录（`--open-browser` 保留老做法）；登录的账号已经被别的席位用着时当场提醒；重新登录会清掉旧账号的额度缓存、冷却和预热安排。`add --reserve`：备用席位，其它席位都用不了时才用，适合 App 里也要用的号；用 `add` 改已有的席位也不用再写 `--claude`。新的 Codex 席位继承 `~/.codex/config.toml`，并链接 `AGENTS.md`、prompts、skills、rules；Claude 席位还会链接 `keybindings.json` 和 `plugins/`。定时任务记下你的 `PATH`（以及 `CODEX_BIN` / `CLAUDE_BIN` / `CODEX_POOL_ROOT`），找不到 codex / claude 时直说，不再误报成"没联网"或"没登录"。codex 替身命令也和 claude 替身命令一样：`~/.local/bin` 里是你自己的命令行工具时，改装到 `~/.codex-pool/bin`；`uninstall.sh --purge` 会登出它创建的 Claude 席位；唤醒脚本注释里的路径改对了 |
 | v2.0.2 | **备用席位改成护住 5 小时窗口；备用可以跟随你平时的登录；Claude 会话可以委派任务**：备用席位现在也参加按额度平衡，分数打五折，每周额度不至于白白作废；只在 5 小时窗口剩不到 50% 时留给你（其它席位都用不了时照样用它）；`limits` 标出 `（备用 ×0.5）`，或者说明为什么留给你。新命令 `codex-pool reserve-usual claude\|codex on`（默认关）让和你平时的登录同一个账号的席位自动当备用，每个命令都重新读一次，所以切换账号后备用自动跟着换，不用再运行别的命令；用 `--reserve` 设的照样是备用。`status` 把这些席位标成 `备用（跟随你平时的登录）`，并说明你平时的登录现在是哪个账号。README 里新增一条建议：会在 Claude 或 ChatGPT App 里切换账号的话，每个账号单独一个席位，别用 `--home default`。新命令 `codex-pool delegate "任务说明"` 让 Claude 会话把大任务交给另一个 Claude 席位，只拿回一份短报告和一行汇总（完整过程记在 `delegate-logs/` 里）；撞线照样换号，`--resume` 接着提要求，`--review` 让另一个席位复查改动，`git push` 这类发布命令一律拒绝，也不能层层委派 |
+| v2.1.0 | **模型满了先等，等不到就交给另一家**："Selected model is at capacity"、"Policy-restricted capacity is unavailable" 和 Claude 的 529 Overloaded 不再当成别的错误：不冷却、不换席位，同一个席位、同一个模型重试约 5 分钟，resume 同一个会话（以前这些报错直接让任务失败，resume 时遇到还会从头重跑）。还满，Codex 的任务交给 Claude 席位（`opus`），Claude 的任务（包括 delegate）交给 Codex 席位，只带一份精简的交接说明，不带对话记录。权限只会更严（只读的还是只读，绝不 `bypassPermissions` 或 `--dangerously-bypass-approvals-and-sandbox`），每家最多接一次，输出格式或限制带不过去的任务（要 JSON 事件流、用 worktree、带 `--max-turns` 等）只重试。新命令 `codex-pool fallback` 可以按家关掉；`CODEX_POOL_NO_FALLBACK=1` 只关一条命令 |
 
 ## ❓ 常见问题
 

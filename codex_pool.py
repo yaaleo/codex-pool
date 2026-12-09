@@ -18,6 +18,7 @@ Every feature is optional, use only what you need:
   codex-pool prime [NAME...] [--dry-run]               start idle 5-hour windows
   codex-pool strategy [balance|order] | lang [auto|zh|en] | reset [NAME...]
   codex-pool reserve-usual [claude|codex] [on|off]     keep the seat your usual login is on in reserve
+  codex-pool fallback [codex|claude] [on|off|ORDER]    when a model stays at capacity, hand the task to the other provider
   codex-pool shim ... / claude-shim ...                what ~/.local/bin/codex and ~/.local/bin/claude call
 
 Scheduling (balance, the default): among seats of the right kind that aren't cooling down, prefer the
@@ -31,6 +32,16 @@ reserve-usual on for a kind, any seat on the same account as your usual login (~
 Usage limit / 429 -> that seat cools down and the task resumes on the next seat (the session file is
 copied over); 401 / expired login -> the seat is disabled until you log in again.
 
+Model at capacity ("Selected model is at capacity", Claude's 529 Overloaded) is the provider being busy, not
+the seat's quota: no cooldown, no seat switch. The same seat retries the same model after 30, 60, 90 and
+120 s, resuming the same session. Still busy after that (about 5 minutes) -> the task goes to the other
+provider (Codex -> a Claude seat on opus; Claude, delegate included -> a Codex seat) with a short handoff
+note, since a session can't cross providers. Permissions only ever get stricter, each provider gets a task
+at most once, and a receiver that is busy too retries twice (after 30 and 60 s), then gives up. Tasks
+whose output or limits can't carry over (a JSON event stream, --worktree, --max-turns...) only retry.
+Claude receivers get Read / Grep / Glob, plus Edit / Write under acceptEdits when the source can write.
+Bash is disabled, and the receiver lists checks for the caller to run. Web tools require live web search.
+
 Logging in a Claude seat doesn't let the browser open by itself (one click there would bind whatever
 account it is signed in to): the login link goes to the clipboard and the terminal, to paste into a
 private window. --open-browser, and seats on your usual login (--home default), keep the old way.
@@ -43,7 +54,9 @@ summary line; the full run goes to $CODEX_POOL_ROOT/delegate-logs/. A delegate c
 Environment: CODEX_POOL_ROOT (default ~/.codex-pool), CODEX_BIN / CLAUDE_BIN (the real CLIs),
 CODEX_POOL_LANG (zh / en), CODEX_POOL_BYPASS=1 (the shims pass everything straight through),
 CODEX_POOL_NO_CLIPBOARD=1 (Claude logins leave the clipboard alone), CODEX_POOL_DELEGATE_MODEL /
-CODEX_POOL_DELEGATE_EFFORT (delegate's defaults: opus / max).
+CODEX_POOL_DELEGATE_EFFORT (delegate's defaults: opus / max), CODEX_POOL_BUSY_WAITS (seconds between
+busy retries, default 30,60,90,120), CODEX_POOL_NO_FALLBACK=1 (busy tasks only retry, never change
+provider), CODEX_POOL_FALLBACK_CLAUDE_MODEL (the model a Claude seat takes over with; default opus).
 """
 import argparse
 import base64
@@ -51,6 +64,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import json
+import math
 import os
 import plistlib
 import queue
@@ -66,6 +80,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 ROOT = Path(os.environ.get("CODEX_POOL_ROOT", str(Path.home() / ".codex-pool"))).expanduser()
@@ -116,6 +131,39 @@ DEFAULT_RESUME_PROMPT = T(
     "The previous turn was interrupted by an account usage limit. Check the current state of the workspace and "
     "continue the original task from where it stopped. Don't repeat steps that are already done.",
 )
+BUSY_RESUME_PROMPT = T(
+    "上一轮因为模型满了（服务繁忙）被中断了。请检查当前工作区状态，从中断的地方继续完成原任务，不要重复已完成的步骤。",
+    "The previous turn was interrupted because the model was at capacity. Check the current state of the workspace "
+    "and continue the original task from where it stopped. Don't repeat steps that are already done.",
+)
+BUSY_WAITS = (30, 60, 90, 120)  # 模型满了：同一席位重试前各等几秒，一共约 5 分钟（CODEX_POOL_BUSY_WAITS 可改）
+
+
+def busy_waits():
+    """busy 时同一席位重试前各等几秒：CODEX_POOL_BUSY_WAITS（逗号分隔，比如 "0,0"），没设或写错就用 BUSY_WAITS。"""
+    v = os.environ.get("CODEX_POOL_BUSY_WAITS")
+    if v is not None:
+        try:
+            waits = tuple(float(x) for x in v.split(",")) if v.strip() else ()
+            # 秒数还得落在平台 sleep 可表示的范围内。
+            if all(math.isfinite(w) and 0 <= w <= 2**31 - 1 for w in waits):
+                return waits
+        except ValueError:
+            pass
+        log(T("CODEX_POOL_BUSY_WAITS 无效，使用默认重试间隔",
+              "Invalid CODEX_POOL_BUSY_WAITS; using the default retry delays"))
+    return BUSY_WAITS
+
+
+def fmt_dur(secs):
+    return T(f"{secs / 60:.0f} 分钟", f"{secs / 60:.0f} min") if secs >= 90 else T(f"{secs:.0f} 秒", f"{secs:.0f} s")
+
+
+# 模型满了（服务商那边忙，不是账号额度）。要先认它：这些说法不能被当成撞线 / 限流 / 登录失效
+BUSY_RE = re.compile(r"at capacity|server_is_overloaded|server is overloaded|\bcapacity (?:is )?unavailable\b|\boverloaded\b",
+                     re.I)
+# API Error: 529 {… "overloaded_error" …} / API Error: Repeated 529 Overloaded errors / API Error: 529 status code (no body)
+CLAUDE_BUSY_RE = re.compile(r"API Error:?\D{0,20}\b529\b|overloaded_error|\boverloaded\b", re.I)
 
 # 额度是按成员算的（实测同一工作空间的两个成员用量各自独立），所以只冷却撞线的那个席位
 LIMIT_RE = re.compile(
@@ -522,8 +570,11 @@ def earliest_ready(st, kind=CODEX, exclude=()):
 # ---------------- 限流识别 & 解析恢复时间 ----------------
 
 def classify(msg):
+    """codex 的报错归类：busy（模型满了）/ limit / rate / auth / other。busy 最先认。"""
     if not msg:
         return "other"
+    if BUSY_RE.search(msg):
+        return "busy"
     if LIMIT_RE.search(msg):
         return "limit"
     if RATE_RE.search(msg):
@@ -1312,8 +1363,9 @@ def render_item(item):
         print(f"  ✎ {paths}", file=sys.stderr, flush=True)
 
 
-def run_codex(cmd, env, raw, verbose, final_only=False):
-    """final_only：中间的 agent 消息打到 stderr，只把最后一条留给调用方打到 stdout（和 codex exec 的习惯一致）。"""
+def run_codex(cmd, env, raw, verbose, final_only=False, sink=None):
+    """final_only：中间的 agent 消息打到 stderr，只把最后一条留给调用方打到 stdout（和 codex exec 的习惯一致）。
+    sink：每一行输出都原样交给它（接力给 delegate 时，记进 delegate 的日志）。"""
     p = subprocess.Popen(
         cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, bufsize=1,
@@ -1332,6 +1384,8 @@ def run_codex(cmd, env, raw, verbose, final_only=False):
     res = {"thread_id": None, "failed": None, "last_error": None, "last_message": None}
     try:
         for line in p.stdout:
+            if sink:
+                sink(line)
             if raw:
                 sys.stdout.write(line)
                 sys.stdout.flush()
@@ -1374,6 +1428,10 @@ def strip_flag(args, flag):
     return [a for a in args if a != flag]
 
 
+def has_option(opts, *names):
+    return any(o.partition("=")[0] in names for o in opts)
+
+
 def opt_value(opts, *names):
     for i, o in enumerate(opts):
         if o in names and i + 1 < len(opts):
@@ -1382,6 +1440,43 @@ def opt_value(opts, *names):
             if n.startswith("--") and o.startswith(n + "="):
                 return o.split("=", 1)[1]
     return None
+
+
+def opt_all(opts, *names):
+    """要一个值的选项写了几次，就把几个值都拿出来（--add-dir a --add-dir b）。"""
+    out = []
+    for i, o in enumerate(opts):
+        if o in names and i + 1 < len(opts):
+            out.append(opts[i + 1])
+        out += [o.split("=", 1)[1] for n in names if n.startswith("--") and o.startswith(n + "=")]
+    return out
+
+
+def multi_values(opts, *names):
+    """可变长选项（-i a b、--add-dir a b、--allowedTools x y）的全部取值，写了几次都算上；也认 --名字=值。"""
+    out, i = [], 0
+    while i < len(opts):
+        o = opts[i]
+        i += 1
+        if o in names:
+            while i < len(opts) and not opts[i].startswith("-"):
+                out.append(opts[i])
+                i += 1
+        else:
+            out += [o.split("=", 1)[1] for n in names if n.startswith("--") and o.startswith(n + "=")]
+    return out
+
+
+def codex_config(opts, key):
+    """-c / --config 里某个键的值（去掉引号）；没写返回 None，写了几次取最后一次。"""
+    val = None
+    for i, o in enumerate(opts):
+        kv = opts[i + 1] if o in ("-c", "--config") and i + 1 < len(opts) else \
+            o.split("=", 1)[1] if o.startswith("--config=") else ""
+        k, eq, v = kv.partition("=")
+        if eq and k.strip() == key:
+            val = v.strip().strip("'\"")
+    return val
 
 
 def sub_thread_id(sub, opts):
@@ -1420,18 +1515,31 @@ def prepare_sub(sub, home, opts):
 
 
 def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=False, verbose=False,
-             limit_cooldown=3600, rate_cooldown=120, max_attempts=0, resume_prompt=DEFAULT_RESUME_PROMPT):
-    """调度核心。opts：codex exec 的选项；prompt：新任务；sub：子命令（resume/fork/review 及其参数），二选一。"""
+             limit_cooldown=3600, rate_cooldown=120, max_attempts=0, resume_prompt=DEFAULT_RESUME_PROMPT,
+             waits=None, handoff=True, seat_hint=None, emit=True, info=None, sink=None, exclude=()):
+    """调度核心。opts：codex exec 的选项；prompt：新任务；sub：子命令（resume/fork/review 及其参数），二选一。
+    模型满了（busy）：不冷却、不换席位，同一席位隔 waits 秒再试（有会话就 resume 同一个会话）；还满，handoff 时
+    交给别家（hand_off）。接手别家的任务时：seat_hint 先用这个席位；emit=False 不打印最后的回复，席位、会话、
+    回复和是不是一直满记进 info；sink 收到每一行输出，每次开跑前还有一行 {"type": "codex_pool", "seat": ...}。"""
     codex = codex_bin()
     can_resume = not (sub and sub[0] == "review")  # review 是一次性的，换席位直接重跑
     thread_id = None      # 中断时要接着跑的会话
     thread_home = None    # 最新版会话文件所在的席位目录
     restarted = False
     attempts = 0
-    preferred = None
+    preferred = seat_hint
+    sub_opts = split_exec_tail(sub[1:], REVIEW_VALUE_OPTS if not can_resume else ())[0] if sub else []
+    retry_opts = split_exec_tail(sub[1:], skip=("--last", "--all"))[0] if sub and can_resume else []
+    all_opts = [*opts, *sub_opts]
+    persist = "--ephemeral" not in all_opts
     if sub and sub[0] in ("resume", "fork"):
         tid = sub_thread_id(sub, opts)
-        preferred = owner_seat(tid) if tid else None
+        preferred = preferred or (owner_seat(tid) if tid else None)
+    waits = busy_waits() if waits is None else waits
+    busy, busy_since, stick, why = 0, None, None, "limit"  # why：上一次为什么被打断（决定 resume 时怎么说）
+    last_message = None  # 到目前为止最后一条助手消息（交接说明里用）
+    model = opt_value([*sub_opts, *opts], "-m", "--model") or codex_config(all_opts, "model")
+    who = T(f"{model} " if model else "模型", model or "the model")  # 日志里"谁满了"
     refresh_limits_if_stale()
 
     while True:
@@ -1441,8 +1549,12 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
                            "No Codex seats in the pool yet: codex-pool add <name> (or init), then login"))
             limit = max_attempts or 3 * len(seat_names(st, CODEX, "pool"))
             now = time.time()
-            seat = pick_seat(st, now, preferred)
-            ready = earliest_ready(st)
+            if stick and usable(st, stick) and st["seats"].get(stick, {}).get("cooldown_until", 0) <= now:
+                seat = stick  # 模型满了：同一个席位再试
+            else:
+                seat = pick_seat(st, now, preferred, exclude=exclude)
+            stick = None
+            ready = earliest_ready(st, exclude=exclude)
             if seat:
                 st["seats"].setdefault(seat, {})["last_used"] = now
                 st["last_seat"] = seat
@@ -1478,8 +1590,10 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
                 resuming = False
                 thread_id = None
 
+        after_busy = resuming and why == "busy"  # 这次 resume 是因为模型满了：再出错也不从头重跑
         if resuming:
-            tail = ["resume", thread_id, resume_prompt]
+            rp = BUSY_RESUME_PROMPT if after_busy and resume_prompt == DEFAULT_RESUME_PROMPT else resume_prompt
+            tail = ["resume", thread_id, *retry_opts, "--", rp]
             log(T(f"→ {seat}：resume 会话 {thread_id[:8]}…", f"→ {seat}: resuming session {thread_id[:8]}…"))
         elif sub:
             tail = prepare_sub(sub, home, opts)
@@ -1488,23 +1602,68 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
             tail = ["--", prompt] if prompt.startswith("-") else [prompt]
             log(T(f"→ {seat}：开始任务", f"→ {seat}: starting task"))
 
-        cmd = [codex, "exec", "--json", *opts, *tail]
-        res = run_codex(cmd, seat_env(seat), raw, verbose, final_only)
+        if sink:
+            sink(json.dumps({"type": "codex_pool", "seat": seat, "resume": thread_id if resuming else None}) + "\n")
+        cmd = [codex, "exec", *([] if "--json" in sub_opts else ["--json"]), *opts, *tail]
+        if info is not None:
+            info.setdefault("seats", set()).add(seat)
+        res = run_codex(cmd, seat_env(seat), raw, verbose, final_only, sink)
         if res["thread_id"]:
             thread_id, thread_home = res["thread_id"], home
+        last_message = res["last_message"] or last_message
 
         if res["rc"] == 0 and not res["failed"]:
             with locked_state() as st:
                 s = st["seats"].setdefault(seat, {})
                 s["last_ok"] = time.time()
                 s.pop("last_error", None)
-            if final_only and res["last_message"]:
+            if info is not None:
+                info.update(seat=seat, session=thread_id, text=res["last_message"])
+            if final_only and emit and res["last_message"]:
                 print(res["last_message"], flush=True)
             log(T(f"✓ 完成（席位 {seat}，会话 {thread_id}）", f"✓ done (seat {seat}, session {thread_id})"))
             return 0
 
         msg = res["failed"] or res["last_error"] or res["stderr"] or f"exit {res['rc']}"
         kind = classify(msg)
+        why = "busy" if kind == "busy" else "limit"
+
+        if kind == "busy":  # 服务商那边忙：不冷却、不换席位，绝不当成"resume 失败"去从头重跑
+            busy_since = busy_since or time.time()
+            if busy < len(waits):
+                w, busy = waits[busy], busy + 1
+                log(T(f"✗ {who}满了（{seat}），同一席位 {w:g} 秒后重试（{busy}/{len(waits)}）",
+                      f"✗ {who} is at capacity ({seat}); retrying on the same seat in {w:g} s ({busy}/{len(waits)})"))
+                time.sleep(w)
+                stick, attempts = seat, attempts - 1
+                if not persist:
+                    thread_id = None  # 会话没存下来，没法 resume：原样重跑
+                continue
+            if info is not None:
+                info.update(seat=seat, session=thread_id, text=last_message, busy=True)
+            out = codex_handoff(all_opts, prompt, sub, raw, last_message, thread_id, sink,
+                                fmt_dur(time.time() - busy_since), waits) if handoff else None
+            if out is None:
+                if final_only and emit and res["last_message"]:
+                    print(res["last_message"], flush=True)
+                log(T(f"✗ {who}一直满（同一席位重试了 {busy} 次），停下",
+                      f"✗ {who} is still at capacity after {busy} retries on the same seat; stopping"))
+                return res["rc"] or 1
+            text, ok = out.get("text"), out["rc"] == 0
+            # 接手方成功了就交它的回复（没有回复就什么都不打）；没做成：和不接力时一样交出原来那句
+            shown = text if ok else (res["last_message"] if final_only else None)
+            if emit and shown:
+                print(shown, flush=True)
+            out_file = opt_value([*sub_opts, *opts], "-o", "--output-last-message")
+            if ok and text and out_file:  # 和 codex 一样，把最后的回复写进 -o 的文件
+                try:
+                    Path(out_file).expanduser().write_text(text)
+                except OSError as e:
+                    log(T(f"写不了 {out_file}：{e.strerror}", f"Can't write {out_file}: {e.strerror}"))
+            if out["busy"]:
+                log(T(f"✗ Codex 和 {PROVIDERS[out['kind']]['label']} 都满了，停下",
+                      f"✗ Codex and {PROVIDERS[out['kind']]['label']} are both at capacity; stopping"))
+            return out["rc"]
 
         if kind in ("limit", "rate"):
             reset = parse_reset(msg)
@@ -1534,7 +1693,11 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
                   f"✗ {seat} login expired, seat disabled. Fix: codex-pool login {seat}"))
             continue
 
-        if resuming and not restarted:
+        if after_busy:  # 比如 --worktree 的会话 codex 不让 resume：从头重跑会把做过的再做一遍，不如停下
+            log(T(f"模型满了之后接着跑没成功，不从头重跑（那样会把做过的再做一遍）；会话 {thread_id} 还在",
+                  f"Resuming after the model was at capacity failed; not starting over, which would redo the work "
+                  f"(session {thread_id} is kept)"))
+        elif resuming and not restarted:
             restarted = True
             thread_id = None
             log(T(f"resume 失败（{msg[:160]}），在 {seat} 上从头重跑一次",
@@ -1542,7 +1705,9 @@ def run_pool(opts, prompt=None, sub=None, raw=False, final_only=False, wait=Fals
             attempts -= 1
             continue
 
-        if final_only and res["last_message"]:
+        if info is not None:
+            info.update(seat=seat, session=thread_id, text=res["last_message"])
+        if final_only and emit and res["last_message"]:
             print(res["last_message"], flush=True)
         log(T(f"✗ 任务失败（不是限流，不换席位）：{msg[:500]}",
               f"✗ task failed (not a rate limit, not switching seats): {msg[:500]}"))
@@ -1563,7 +1728,7 @@ def cmd_run(a):
         args = ["-p", *a.codex_args] + (["--output-format", "stream-json"] if a.raw else []) + ["--", prompt]
         return run_pool_claude(args, wait=a.wait, limit_cooldown=a.limit_cooldown, rate_cooldown=a.rate_cooldown,
                                max_attempts=a.max_attempts, resume_prompt=a.resume_prompt)
-    return run_pool(strip_flag(a.codex_args, "--json"), prompt=prompt, raw=a.raw, wait=a.wait,
+    return run_pool(strip_flag(a.codex_args, "--json"), prompt=prompt, raw=a.raw or "--json" in a.codex_args, wait=a.wait,
                     verbose=a.verbose, limit_cooldown=a.limit_cooldown, rate_cooldown=a.rate_cooldown,
                     max_attempts=a.max_attempts, resume_prompt=a.resume_prompt)
 
@@ -1646,7 +1811,8 @@ def shim_main(args):
         passthrough()
 
     opts, prompt, sub = split_exec_args(rest)
-    raw = "--json" in opts
+    sub_opts = split_exec_tail(sub[1:], REVIEW_VALUE_OPTS if sub[0] == "review" else ())[0] if sub else []
+    raw = "--json" in opts or "--json" in sub_opts
     opts = strip_flag(opts, "--json")
     if sub:
         if "-" in sub[1:]:
@@ -1873,7 +2039,12 @@ def scan_claude_transcripts(name, newest=3):
 
 
 def classify_claude(msg, rejected=None):
-    if rejected or (msg and CLAUDE_LIMIT_RE.search(msg)):
+    """claude 的报错归类：限额事件说被拒（rejected）就是撞线；否则 busy（529 Overloaded）最先认。"""
+    if rejected:
+        return "limit"
+    if msg and CLAUDE_BUSY_RE.search(msg):
+        return "busy"
+    if msg and CLAUDE_LIMIT_RE.search(msg):
         return "limit"
     if msg and re.search(r"\b429\b|too many requests|rate_limit_error", msg, re.I):
         return "rate"
@@ -1911,11 +2082,50 @@ def parse_claude_reset(msg, now=None):
     return parse_reset(msg, now)
 
 
-def run_claude_once(cmd, env, stdin_data, forward, sink=None):
+def assistant_text(message):
+    """Claude 一条助手消息里的文字（不算工具调用；API 报错不算）。没有返回 None。"""
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        text = content
+    else:
+        text = "\n".join(str(c.get("text") or "") for c in content or []
+                         if isinstance(c, dict) and c.get("type") == "text")
+    text = text.strip()
+    return None if not text or text.startswith("API Error") else text
+
+
+def tail_lines(path, size=262144):
+    """文件最后 size 字节里的各行（第一行可能是半截）。读不了返回 []。"""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - size))
+            return fh.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return []
+
+
+def claude_last_text(names, sid):
+    """Claude 会话记录里最后一条助手消息的文字（交接说明用），没有返回 None。"""
+    owner = claude_owner(names, sid) if sid else None
+    f = claude_session_file(owner, sid) if owner else None
+    for line in reversed(tail_lines(f) if f else []):
+        if '"assistant"' not in line:
+            continue
+        with contextlib.suppress(ValueError):
+            e = json.loads(line)
+            if isinstance(e, dict) and e.get("type") == "assistant" and not e.get("isApiErrorMessage"):
+                text = assistant_text(e.get("message"))
+                if text:
+                    return text
+    return None
+
+
+def run_claude_once(cmd, env, stdin_data, forward, sink=None, cwd=None):
     """跑一次 claude -p（stream-json）。forward：事件原样转发到 stdout，但 result 先扣下（换号重跑时不发）。
-    sink：每一行输出（包括 result）都原样交给它。"""
+    sink：每一行输出（包括 result）都原样交给它。cwd：在这个目录里跑（默认当前目录）。"""
     p = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, cwd=cwd)
     if stdin_data is not None:
         def feed():
             with contextlib.suppress(OSError):
@@ -1930,7 +2140,7 @@ def run_claude_once(cmd, env, stdin_data, forward, sink=None):
 
     th = threading.Thread(target=drain_stderr, daemon=True)
     th.start()
-    res = {"session_id": None, "result": None, "result_line": None, "rejected": None, "windows": {}}
+    res = {"session_id": None, "result": None, "result_line": None, "rejected": None, "windows": {}, "last_text": None}
     try:
         for line in p.stdout:
             if sink:
@@ -1944,6 +2154,8 @@ def run_claude_once(cmd, env, stdin_data, forward, sink=None):
             t = ev.get("type")
             if t == "system" and ev.get("subtype") == "init":
                 res["session_id"] = ev.get("session_id") or res["session_id"]
+            elif t == "assistant":
+                res["last_text"] = assistant_text(ev.get("message")) or res["last_text"]
             elif t == "rate_limit_event":
                 info = ev.get("rate_limit_info") or {}
                 wins = dict(info.get("unifiedWindows") or {})
@@ -1979,14 +2191,33 @@ def emit_claude_result(fmt, res):
     sys.stdout.flush()
 
 
+def handoff_result(base, ok, text, msg, session_id, started):
+    """接手方跑完后交给 claude -p 调用方的 result。字段和 Claude 自己的 result 一样齐（json 的调用方会读 duration_ms、
+    usage、permission_denials 这些），用 Claude 最后那次的 result 打底；成没成功看接手方的退出码：成功就是它的回复
+    （没有回复就是空串），没成功就还是 Claude 自己的报错，和不接力时一样。"""
+    usage = {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}
+    r = {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": msg,
+         "duration_ms": int((time.time() - started) * 1000), "duration_api_ms": 0, "num_turns": 0, "stop_reason": None,
+         "session_id": session_id, "total_cost_usd": 0, "usage": usage, "modelUsage": {}, "permission_denials": [],
+         **(base or {})}
+    if ok:
+        r.update(subtype="success", is_error=False, result=text or "")
+        for k in ("errors", "terminal_reason"):  # 那是 Claude 自己出错时的说明
+            r.pop(k, None)
+    else:
+        r["is_error"] = True
+    return r
+
+
 def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate_cooldown=120, max_attempts=0,
                     resume_prompt=DEFAULT_RESUME_PROMPT, seat_hint=None, force_seat=None, exclude=(), sink=None,
-                    emit=True, info=None):
+                    emit=True, info=None, waits=None, handoff=True, cwd=None, task=None, codex_exclude=()):
     """claude -p 的调度核心。args：给 claude 的参数（带 -p 和提示词）。撞线 → 冷却这个号，
-    会话记录复制到下一个号，用 --resume 接着跑。
+    会话记录复制到下一个号，用 --resume 接着跑。模型满了（busy）和 run_pool 一样：同一席位隔 waits 秒再试，
+    还满，handoff 时交给别家（task：交接说明里写的原任务，默认就是提示词）。
     给 delegate 用的：force_seat 第一次就用这个席位（之后撞线照常换号）；exclude 里的席位不用；
     sink 收到 claude 输出的每一行，每次开跑前还有一行 {"type": "codex_pool", "seat": ...}；
-    emit=False 不打印结果，最后的结果、席位、会话记进 info。"""
+    emit=False 不打印结果，最后的结果、席位、会话记进 info。cwd：claude 在这个目录里跑（接手 Codex 的 -C）。"""
     real = claude_bin()
     if not real:
         sys.exit(T("找不到 claude：装一下 Claude Code，或设 CLAUDE_BIN=/path/to/claude",
@@ -2013,6 +2244,12 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
     session_id = session_seat = None
     attempts, restarted = 0, False
     forced = force_seat
+    waits = busy_waits() if waits is None else waits
+    busy, busy_since, stick, why = 0, None, None, "limit"  # why：上一次为什么被打断（决定 resume 时怎么说）
+    last_text = None  # 到目前为止最后一条助手消息（交接说明里用）
+    started = time.time()
+    model = opt_value(opts, "--model")
+    who = T(f"{model} " if model else "模型", model or "the model")  # 日志里"谁满了"
 
     while True:
         with locked_state() as st:
@@ -2025,8 +2262,11 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
             if forced:
                 cool_until = st["seats"].get(forced, {}).get("cooldown_until", 0)
                 seat = forced if usable(st, forced) and cool_until <= now else None
+            elif stick and usable(st, stick) and st["seats"].get(stick, {}).get("cooldown_until", 0) <= now:
+                seat = stick  # 模型满了：同一个席位再试
             else:
                 seat = pick_seat(st, now, preferred, kind=CLAUDE, exclude=exclude)
+            stick = None
             ready = earliest_ready(st, CLAUDE, exclude)
             if seat:
                 st["seats"].setdefault(seat, {})["last_used"] = now
@@ -2074,9 +2314,11 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
         if resuming and session_seat != seat and not copy_claude_session(session_seat, seat, session_id):
             log(T("找不到上一个席位的会话记录，改为从头重跑", "Can't find the previous seat's session file; starting over"))
             resuming, session_id = False, None
+        after_busy = resuming and why == "busy"  # 这次 resume 是因为模型满了：再出错也不从头重跑
         if resuming:
+            rp = BUSY_RESUME_PROMPT if after_busy and resume_prompt == DEFAULT_RESUME_PROMPT else resume_prompt
             cmd = [real, *without_resume(opts), "--resume", session_id, "--output-format", "stream-json", "--verbose",
-                   "--", resume_prompt]
+                   "--", rp]
             feed = None
             log(T(f"→ {seat}：resume 会话 {session_id[:8]}…", f"→ {seat}: resuming session {session_id[:8]}…"))
         else:
@@ -2090,9 +2332,10 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
 
         if sink:
             sink(json.dumps({"type": "codex_pool", "seat": seat, "resume": session_id if resuming else None}) + "\n")
-        res = run_claude_once(cmd, seat_env(seat), feed, forward=(fmt == "stream-json"), sink=sink)
+        res = run_claude_once(cmd, seat_env(seat), feed, forward=(fmt == "stream-json"), sink=sink, cwd=cwd)
         if res["session_id"] and persist:
             session_id, session_seat = res["session_id"], seat
+        last_text = res["last_text"] or last_text
         remember_claude_limits(seat, res["windows"])
         r = res["result"] or {}
         # 万一撞线了却按"成功"收尾：请求被拒（rejected）且结果只有一句撞线提示，照样当撞线处理
@@ -2110,8 +2353,49 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
             log(T(f"✓ 完成（席位 {seat}，会话 {session_id}）", f"✓ done (seat {seat}, session {session_id})"))
             return 0
 
-        msg = str(r.get("result") or "") or res["stderr"] or f"exit {res['rc']}"
+        errors = r.get("errors")
+        error_text = "\n".join(str(e) for e in errors if e) if isinstance(errors, list) else ""
+        msg = "\n".join(filter(None, (str(r.get("result") or "") or res["stderr"], error_text))) or f"exit {res['rc']}"
         kind = classify_claude(msg, res["rejected"])
+        why = "busy" if kind == "busy" else "limit"
+        if kind == "busy":  # 服务商那边忙：不冷却、不换席位，绝不当成"resume 失败"去从头重跑
+            busy_since = busy_since or time.time()
+            if busy < len(waits):
+                w, busy = waits[busy], busy + 1
+                log(T(f"✗ {who}满了（{seat}），同一席位 {w:g} 秒后重试（{busy}/{len(waits)}）",
+                      f"✗ {who} is at capacity ({seat}); retrying on the same seat in {w:g} s ({busy}/{len(waits)})"))
+                time.sleep(w)
+                stick, attempts = seat, attempts - 1
+                continue
+            if info is not None:
+                info.update(seat=seat, session_id=res["session_id"], result=res["result"], busy=True)
+            out = None
+            if handoff:
+                if not last_text and (session_id or want_sid):  # 这次一句话都没说出来：看会话记录里上一轮说到哪
+                    last_text = claude_last_text(names, session_id or want_sid)
+                out = claude_handoff(opts, prompt, stdin_data, task, fmt, last_text, sink,
+                                     fmt_dur(time.time() - busy_since), waits, codex_exclude)
+            if out is None:
+                if emit:
+                    emit_claude_result(fmt, res)
+                if not res["result"] and res["stderr"]:
+                    print(res["stderr"], file=sys.stderr)
+                log(T(f"✗ {who}一直满（同一席位重试了 {busy} 次），停下",
+                      f"✗ {who} is still at capacity after {busy} retries on the same seat; stopping"))
+                return res["rc"] or 1
+            label = PROVIDERS[out["kind"]]["label"]
+            r = handoff_result(res["result"], out["rc"] == 0, out.get("text"), msg, session_id, started)
+            r["codex_pool_handoff"] = {"provider": out["kind"], "seat": out["seat"], "session": out["session"]}
+            line = json.dumps(r, ensure_ascii=False) + "\n"
+            if sink:
+                sink(json.dumps({"type": "codex_pool_handoff", **r["codex_pool_handoff"], "rc": out["rc"]}) + "\n")
+            if info is not None:
+                info.update(session_id=session_id, result=r, handoff=out)
+            if emit:
+                emit_claude_result(fmt, {"result": r, "result_line": line})
+            if out["busy"]:
+                log(T(f"✗ Claude 和 {label} 都满了，停下", f"✗ Claude and {label} are both at capacity; stopping"))
+            return out["rc"]
         if kind in ("limit", "rate"):
             reset = (_epoch((res["rejected"] or {}).get("resetsAt")) or parse_claude_reset(msg)) if kind == "limit" else None
             default = limit_cooldown if kind == "limit" else rate_cooldown
@@ -2133,7 +2417,11 @@ def run_pool_claude(args, stdin_data=None, wait=False, limit_cooldown=3600, rate
             log(T(f"✗ {seat} 登录失效，已禁用。修复：codex-pool login {seat}",
                   f"✗ {seat} login expired, seat disabled. Fix: codex-pool login {seat}"))
             continue
-        if resuming and not restarted:
+        if after_busy:  # 从头重跑会把做过的再做一遍，不如停下
+            log(T(f"模型满了之后接着跑没成功，不从头重跑（那样会把做过的再做一遍）；会话 {session_id} 还在",
+                  f"Resuming after the model was at capacity failed; not starting over, which would redo the work "
+                  f"(session {session_id} is kept)"))
+        elif resuming and not restarted:
             restarted, session_id = True, None
             log(T(f"resume 失败（{msg[:160]}），在 {seat} 上从头重跑一次",
                   f"resume failed ({msg[:160]}); starting over once on {seat}"))
@@ -2286,18 +2574,28 @@ def git_root(cwd):
     return None
 
 
-def delegate_context(cwd=None):
-    """自动加在任务前面的一小段背景：当前目录；在 git 仓库里再加分支和 git status --short 的前 30 行。"""
+# 给别家准备的 diff 在我们自己的进程里跑，不在谁的沙箱里：不调 git 配置的外部 diff / textconv 程序，也不要颜色
+SAFE_DIFF = ("--no-ext-diff", "--no-textconv", "--no-color")
+
+
+def run_git(cwd, *args, timeout=15):
+    """在 cwd 里跑一条只读的 git 命令，返回 stdout；出错返回 None。"""
+    try:
+        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
+
+
+def delegate_context(cwd=None, head="[codex-pool delegate] Context", stat=False):
+    """自动加在任务前面的一小段背景：当前目录；在 git 仓库里再加分支和 git status --short 的前 30 行
+    （stat：再加 git diff --stat，交给别家接着做时用）。"""
     cwd = cwd or os.getcwd()
-    lines = ["[codex-pool delegate] Context", f"cwd: {cwd}"]
+    lines = [head, f"cwd: {cwd}"]
 
     def git(*args):
-        try:
-            p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=15,
-                               stdin=subprocess.DEVNULL, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return p.stdout if p.returncode == 0 else None
+        return run_git(cwd, *args)
 
     if git_root(cwd):
         status = git("status", "--short")
@@ -2308,6 +2606,11 @@ def delegate_context(cwd=None):
             lines += [f"git branch: {branch}", "git status --short:" + ("" if changed else " clean"), *changed[:30]]
             if len(changed) > 30:
                 lines.append(f"... ({len(changed) - 30} more)")
+            diff = (git("diff", "--stat", *SAFE_DIFF, "HEAD") or git("diff", "--stat", *SAFE_DIFF) or "").splitlines() \
+                if stat else []
+            if diff:  # 最后一行是汇总（几个文件、多少行），截断时也留着
+                lines += ["git diff --stat HEAD:", *(diff if len(diff) <= 30 else
+                                                     [*diff[:29], f"... ({len(diff) - 30} more)", diff[-1]])]
     return "\n".join(lines)
 
 
@@ -2400,12 +2703,14 @@ def denial_text(d):
     return f"{d.get('tool_name') or '?'}: {s if len(s) <= 80 else s[:79] + '…'}"
 
 
-def delegate_once(args, prompt, force_seat=None, exclude=()):
-    """跑一个 delegate：完整输出进日志，stdout 只打印报告、一行汇总和被拒的权限。返回 (退出码, 最后的席位, 报告)。"""
+def delegate_once(args, prompt, force_seat=None, exclude=(), task=None, codex_exclude=()):
+    """跑一个 delegate：完整输出进日志，stdout 只打印报告、一行汇总和被拒的权限。
+    返回 (退出码, Claude 席位, 报告, 接力信息)。
+    task：Claude 一直满、交给别家时，交接说明里写的原任务（任务说明本身，不带开头那段背景）。"""
     t0, dlog, info, stopped = time.time(), DelegateLog(), {}, False
     try:
         rc = run_pool_claude([*args, "--", prompt], sink=dlog, emit=False, info=info, force_seat=force_seat,
-                             exclude=exclude)
+                             exclude=exclude, task=task, codex_exclude=codex_exclude)
     except KeyboardInterrupt:  # Ctrl-C，或者 SIGTERM / SIGHUP（见 cmd_delegate）；claude 已经跟着停了
         rc, stopped = 130, True
     finally:
@@ -2423,6 +2728,13 @@ def delegate_once(args, prompt, force_seat=None, exclude=()):
                 f"日志 {path} · 会话 {sid} · 接着做：{hint}",
                 f"[delegate] seat {dlog.seat} · {mins:.1f} min · {turns} turns · ${dlog.cost:.2f} API-equivalent · "
                 f"log {path} · session {sid} · follow up: {hint}"))
+        h = info.get("handoff")
+        if h:  # Claude 一直满，任务交给了别家
+            label = PROVIDERS[h["kind"]]["label"]
+            print(T(f"[delegate] Claude 满了，交给了 {label} 席位 {h['seat']} 接着做（{label} 会话 {h['session']}）"
+                    + ("；它也满了" if h["busy"] else ""),
+                    f"[delegate] Claude was at capacity, so {label} seat {h['seat']} took the task over "
+                    f"({label} session {h['session']})" + ("; it was at capacity too" if h["busy"] else "")))
         shown = list(dict.fromkeys(denial_text(d) for d in dlog.denials))  # 同一条被拒很多次只打印一次
         for s in shown[:DELEGATE_MAX_DENIALS]:
             print(T(f"被拒的权限：{s}", f"permission denied: {s}"))
@@ -2430,7 +2742,7 @@ def delegate_once(args, prompt, force_seat=None, exclude=()):
             print(T(f"……还有 {len(shown) - DELEGATE_MAX_DENIALS} 条被拒的权限（见日志）",
                     f"… and {len(shown) - DELEGATE_MAX_DENIALS} more permission denials (see the log)"))
     sys.stdout.flush()
-    return rc, info.get("seat") or dlog.seat, report
+    return rc, info.get("seat") or dlog.seat, report, info.get("handoff")
 
 
 def cmd_delegate(a):
@@ -2474,7 +2786,7 @@ def cmd_delegate(a):
     args = base + ["--append-system-prompt", delegate_system_prompt(DELEGATE_REPORT_LINES, a.allow_git)]
     if a.resume:
         args += ["--resume", a.resume]
-    rc, seat, report = delegate_once(args, delegate_prompt(brief), force_seat=a.seat)
+    rc, seat, report, takeover = delegate_once(args, delegate_prompt(brief), force_seat=a.seat, task=brief)
     if a.review and rc != 0:
         print(T("任务没有成功，不复查", "The task didn't succeed, so there's no review"))
     elif a.review:
@@ -2486,8 +2798,557 @@ def cmd_delegate(a):
                     f"No Claude seat other than {seat} is ready, so the review is skipped"))
         else:
             rargs = base + ["--append-system-prompt", delegate_system_prompt(DELEGATE_REVIEW_LINES, a.allow_git)]
-            delegate_once(rargs, delegate_prompt(review_brief(brief, report)), exclude=(seat,))
+            rbrief = review_brief(brief, report)
+            codex_exclude = takeover["seats"] if takeover and takeover["kind"] == CODEX else ()
+            delegate_once(rargs, delegate_prompt(rbrief), exclude=(seat,), task=rbrief, codex_exclude=codex_exclude)
     return rc
+
+
+# ---------------- 模型一直满：交给另一家公司接着做（接力） ----------------
+# 每家的服务器不同：Codex 满了可以换 Claude，反过来也一样。跨公司接不上同一段会话，所以接手方只拿到一份精简的
+# 交接说明；权限只会更严；每个任务每家最多交一次，接手方那边也满就短暂重试后失败，不来回。
+# 以后接 Gemini、DeepSeek：在 PROVIDERS 里加一项（怎么认报错、怎么接手一个任务、用什么模型），
+# 再给它自己的任务配一个像 run_pool 这样的调度循环，满了先问 handoff_order 能不能交，再调 hand_off。
+
+HANDOFF_BUSY_TRIES = 2     # 接手方那边也满：只按前两个间隔再试（默认隔 30、60 秒），然后失败
+HANDOFF_LAST_CHARS = 2000  # 交接说明里"最后一条助手消息"最多带这么多字（太长留结尾：说到哪了）
+HANDOFF_PATH_CHARS = 8000  # 未跟踪文件清单的字数上限
+HANDOFF_ENV = "CODEX_POOL_HANDOFF"          # 接手方（和它起的进程）带着它：在它那边再满，也不会再交出去
+NO_FALLBACK_ENV = "CODEX_POOL_NO_FALLBACK"  # =1：只重试，从不交给别家
+EFFORT_TO_CLAUDE = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
+                    "max": "max", "ultra": "max"}  # codex 的 model_reasoning_effort → claude --effort
+READ_TOOLS, WEB_TOOLS, EDIT_TOOLS = ("Read", "Grep", "Glob"), ("WebSearch", "WebFetch"), ("Edit", "Write")
+REVIEW_VALUE_OPTS = {"--base", "--commit", "--title"}
+
+
+def split_exec_tail(args, more_value_opts=(), skip=()):
+    """拆开子命令里的选项和位置参数，保留选项的值和原有顺序。"""
+    opts, pos, i = [], [], 0
+    while i < len(args):
+        x = args[i]
+        if x == "--":
+            pos += args[i + 1:]
+            break
+        start = i
+        i += 1
+        if x in skip:
+            continue
+        if x in EXEC_VALUE_OPTS or x in more_value_opts:
+            i += 1
+        elif x in EXEC_MULTI_OPTS:
+            while i < len(args) and not args[i].startswith("-"):
+                i += 1
+        elif x == "-" or not x.startswith("-"):
+            pos.append(x)
+            continue
+        opts.extend(args[start:i])
+    return opts, pos
+
+
+def codex_sandbox(opts):
+    """这个 codex 任务的沙箱：read-only / workspace-write / danger-full-access。只看命令行；没写就按 codex exec 的默认
+    当只读（config.toml / profile 里写的不看：拿不准就当只读，接手方的权限只会更严）。"""
+    if "--dangerously-bypass-approvals-and-sandbox" in opts or "--yolo" in opts:
+        return "danger-full-access"
+    mode = opt_value(opts, "-s", "--sandbox") or codex_config(opts, "sandbox_mode")
+    if mode in ("read-only", "workspace-write", "danger-full-access"):
+        return mode
+    # --approve-for-me（别名 --not-so-yolo）就是 workspace-write 沙箱；--full-auto 是老版本的写法
+    return "workspace-write" if any(o in opts for o in ("--approve-for-me", "--not-so-yolo", "--full-auto")) \
+        else "read-only"
+
+
+def codex_last_message(thread_id):
+    """会话文件（rollout）里最后一条助手消息（交接说明用），没有返回 None。"""
+    seat = owner_seat(thread_id)
+    f = find_rollout(seat_home(seat), thread_id) if seat else None
+    for line in reversed(tail_lines(f) if f else []):
+        with contextlib.suppress(ValueError):
+            e = json.loads(line)
+            p = e.get("payload") if isinstance(e, dict) else None
+            if not isinstance(p, dict):
+                continue
+            if e.get("type") == "event_msg" and p.get("type") == "agent_message" and str(p.get("message") or "").strip():
+                return str(p["message"]).strip()
+            if e.get("type") == "response_item" and p.get("type") == "message" and p.get("role") == "assistant":
+                text = "".join(str(c.get("text") or "") for c in p.get("content") or []
+                               if isinstance(c, dict) and c.get("type") == "output_text").strip()
+                if text:
+                    return text
+    return None
+
+
+def handoff_note(origin, task, last=None, extra=None, cwd=None, busy_for=None, followup=False, review=False):
+    """交给别家时发过去的提示词：一份精简的交接说明（原任务、最后一条助手消息、当前目录和 git 状态）。
+    绝不带整段对话记录。"""
+    label = PROVIDERS[origin]["label"]
+    howlong = T(f"（重试了约 {busy_for} 还是满）", f" (still busy after about {busy_for} of retries)") if busy_for else ""
+    parts = [T(f"[codex-pool 接力] 这个任务原本由 {label} 在做，因为它的模型满了{howlong}被中断，现在交给你接着做。"
+               f"你看不到那段会话的记录。",
+               f"[codex-pool handoff] {label} was working on this task and was interrupted because its model is at "
+               f"capacity{howlong}. You are taking it over; you can't see that session's transcript."),
+             (T("任务（一段更早的会话里的后续要求）：", "The task (a follow-up in an earlier session):") if followup
+              else T("原任务：", "The original task:")) + "\n" + task.strip()]
+    if extra:
+        parts.append(extra.strip())
+    last = (last or "").strip()
+    if last:
+        if len(last) > HANDOFF_LAST_CHARS:
+            last = "…" + last[-HANDOFF_LAST_CHARS:]
+        parts.append(T("被中断的会话里最后一条助手消息：", "The last assistant message in the interrupted session:")
+                     + "\n" + last)
+    parts.append(delegate_context(cwd, head="[codex-pool handoff] Context", stat=True))
+    parts.append(T("这是只读的审查：不要改任何文件。", "This is a read-only review: don't change any files.") if review else
+                 T("先检查工作区现状，再从中断的地方接着做：已经做完的步骤不要重做，也不要为了了解情况把所有文件都重读一遍。",
+                   "Check the current state of the workspace first, then continue from where it stopped. Don't redo "
+                   "steps that are already done, and don't re-read every file just to get oriented."))
+    if origin == CODEX:
+        parts.append(T("你不能跑命令。请在报告里列出需要验证的项目（例如测试命令），留给调用方运行。",
+                       "You can't run commands. List any checks, such as test commands, in your report for the caller to run."))
+    return "\n\n".join(parts) + "\n"
+
+
+def review_task(sub, cwd, tmp):
+    """codex review 交给 Claude 时的审查任务。接手的 Claude 只读、不能跑命令，所以先把要审的改动写进 tmp/review.diff，
+    让它用 Read 读：--uncommitted 分别给暂存区、工作区 diff 和新文件，--base X 是 git diff X...HEAD，--commit SHA 是
+    git show SHA。只给了自定义说明、不在 git 仓库或 git 出错：审不了同样的范围，返回 None（只重试、不接力）。"""
+    args, pos = split_exec_tail(sub[1:], REVIEW_VALUE_OPTS)
+    base, commit, title = opt_value(args, "--base"), opt_value(args, "--commit"), opt_value(args, "--title")
+    custom = pos[0] if pos else None
+    new = []
+    root = git_root(cwd)
+    if not root:
+        log(T("codex review 不在 git 仓库里：接手方看不到同样的改动，没有交给别家",
+              "Not handed to another provider: this codex review isn't in a git repository, so the changes can't be "
+              "passed on"))
+        return None
+    if "--uncommitted" in args:
+        staged = run_git(root, "diff", *SAFE_DIFF, "--cached", timeout=120)
+        unstaged = run_git(root, "diff", *SAFE_DIFF, timeout=120)
+        diff = None
+        if staged is not None and unstaged is not None:
+            diff = T(f"暂存区（git diff --cached）\n{staged}\n工作区（git diff）\n{unstaged}",
+                     f"Staged (git diff --cached)\n{staged}\nUnstaged (git diff)\n{unstaged}") if staged or unstaged else ""
+        untracked = run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
+        if untracked is None:
+            log(T("git 拿不到未跟踪文件清单，没有交给别家",
+                  "Not handed to another provider: git couldn't list the untracked files"))
+            return None
+        new = untracked.split("\0")[:-1]
+        what = T("还没提交的改动（暂存的、没暂存的和新文件，和 codex review --uncommitted 一样）",
+                 "the changes that aren't committed yet (staged, unstaged and new files, as codex review --uncommitted "
+                 "does)")
+    elif base:
+        diff = run_git(cwd, "diff", *SAFE_DIFF, f"{base}...HEAD", timeout=120)
+        what = T(f"这个分支相对 {base} 的改动（git diff {base}...HEAD）",
+                 f"the changes on this branch against {base} (git diff {base}...HEAD)")
+    elif commit:
+        diff = run_git(cwd, "show", *SAFE_DIFF, commit, timeout=120)
+        what = T(f"提交 {commit} 带来的改动（git show {commit}）", f"the changes made by commit {commit} (git show {commit})")
+    else:
+        log(T("codex review 只给了自定义说明、没给范围（--uncommitted / --base / --commit）：接手方不能跑 git，"
+              "审不了同样的范围，没有交给别家",
+              "Not handed to another provider: this codex review has custom instructions but no range (--uncommitted "
+              "/ --base / --commit), and the receiver can't run git to review the same thing"))
+        return None
+    if diff is None:
+        log(T("git 拿不到要审的改动，没有交给别家", "Not handed to another provider: git couldn't produce the diff to review"))
+        return None
+    f = Path(tmp) / "review.diff"
+    try:
+        f.write_text(diff, encoding="utf-8")
+    except OSError as e:
+        log(T(f"写不了要审的 diff（{e.strerror}），没有交给别家",
+              f"Not handed to another provider: couldn't write the diff to review ({e.strerror})"))
+        return None
+    n = len(diff.splitlines())
+    lines = [T(f"审查{what}。列出你发现的问题，最严重的在前，每条写明文件和行号：bug、回归、安全漏洞，以及其它合并前"
+               f"该修的问题。没有值得修的就直说。",
+               f"Review {what}. List the problems you find, most serious first, each with its file and line: bugs, "
+               f"regressions, security holes, and anything else that should be fixed before merging. If nothing needs "
+               f"fixing, say so.")]
+    if n:
+        lines.append(T(f"改动在 {f}（{n} 行），用 Read 工具读，太长就分段读；你不能跑命令。",
+                       f"The diff is in {f} ({n} lines). Read it with the Read tool, in chunks if it's long; you can't "
+                       f"run commands."))
+    elif not new:
+        lines.append(T("这个范围里没有改动（diff 是空的）。", "There are no changes in this range (the diff is empty)."))
+    if new:
+        lines.append(T(f"未跟踪文件（相对于仓库根目录 {root}，引号路径用 JSON 表示）：",
+                       f"Untracked files (relative to the repository root {root}, with quoted paths in JSON):"))
+        left = HANDOFF_PATH_CHARS
+        for i, path in enumerate(new):
+            if "\n" in path or "\r" in path or path.startswith('"'):
+                path = json.dumps(path, ensure_ascii=False)
+            left -= len(path) + 1
+            if left < 0:
+                lines.append(T(f"…（还有 {len(new) - i} 个）", f"... ({len(new) - i} more)"))
+                break
+            lines.append(path)
+    if title:
+        lines.append(T(f"提交标题：{title}", f"Commit title: {title}"))
+    if custom:
+        lines.append(T("调用方的审查说明：", "The caller's review instructions:") + "\n" + custom)
+    return "\n".join(lines)
+
+
+def codex_handoff(opts, prompt, sub, raw, last, thread_id, sink, busy_for, waits):
+    """Codex 一直满：把任务整理成中立的样子（job）交给别家（hand_off）。返回接手方的结果；没交出去返回 None。"""
+    order = handoff_order(CODEX)  # 先看能不能交，再做准备（临时目录、diff）
+    if not order:
+        return None
+    if raw or "--json" in opts:
+        log(T("要的是 JSON 事件流（--json），别家的输出对不上，没有交给别家",
+              "Not handed to another provider: the caller wants the JSON event stream (--json), which another "
+              "provider can't produce"))
+        return None
+    if has_option(opts, "--output-schema"):
+        log(T("回复要按 --output-schema 的格式，没有交给别家",
+              "Not handed to another provider: the reply has to follow --output-schema"))
+        return None
+    if has_option(opts, "--worktree", "--remote"):  # 在 codex 管的 worktree / 远程 app server 上跑：接手方打不开那个工作区
+        log(T("Codex 任务用了 --worktree / --remote，接手方打不开同一个工作区，没有交给别家",
+              "Not handed to another provider: the Codex task used --worktree / --remote, and the receiver can't "
+              "open the same workspace"))
+        return None
+    cwd = os.path.abspath(os.path.expanduser(opt_value(opts, "-C", "--cd") or os.getcwd()))
+    if not os.path.isdir(cwd):
+        cwd = os.getcwd()
+    # 只有实时搜索才给 WebSearch / WebFetch：web_search="cached" 只查缓存，不能变成实时联网
+    web = "--search" in opts or (codex_config(opts, "web_search") or "").lower() == "live" or \
+        (codex_config(opts, "tools.web_search") or "").lower() == "true"
+    job = {"cwd": cwd, "write": codex_sandbox(opts) != "read-only", "web": web, "sink": sink,
+           "effort": EFFORT_TO_CLAUDE.get((codex_config(opts, "model_reasoning_effort") or "").lower()),
+           "add_dirs": [os.path.abspath(os.path.expanduser(d)) for d in opt_all(opts, "--add-dir")],
+           "persist": "--ephemeral" not in opts}
+    try:
+        tmpdir = tempfile.TemporaryDirectory(prefix="codex-pool-handoff-")
+    except OSError as e:
+        log(T(f"建不了临时目录（{e.strerror}），没有交给别家",
+              f"Not handed to another provider: couldn't create a temporary directory ({e.strerror})"))
+        return None
+    with tmpdir as tmp:
+        if sub and sub[0] == "review":
+            task = review_task(sub, cwd, tmp)
+            if not task:
+                return None
+            job.update(write=False, web=False, add_dirs=[*job["add_dirs"], tmp],
+                       prompt=handoff_note(CODEX, task, cwd=cwd, busy_for=busy_for, review=True))
+            return hand_off(CODEX, job, busy_for, waits, order)
+        if sub:  # resume / fork：一段更早的会话里的后续要求（会话 id 后面那个参数；--last 时是第一个）
+            sub_opts, pos = split_exec_tail(sub[1:])
+            i = 0 if "--last" in sub_opts else 1
+            task = pos[i] if i < len(pos) else None
+        else:
+            task = prompt
+        if not task or not task.strip():
+            log(T("没有任务原文可以交出去，没有交给别家", "Not handed to another provider: there's no task text to pass on"))
+            return None
+        extra, copies = None, []
+        for k, src in enumerate(multi_values(opts, "-i", "--image")):  # 图片复制一份，接手方用 Read 看
+            dst = Path(tmp) / f"image{k + 1}{Path(src).suffix}"
+            with contextlib.suppress(OSError):
+                shutil.copy2(Path(src).expanduser(), dst)
+                copies.append(str(dst))
+        if copies:
+            job["add_dirs"].append(tmp)
+            extra = T("任务附带的图片（用 Read 工具打开）：", "Images attached to the task (open them with the Read tool):") \
+                + "\n" + "\n".join(copies)
+        last = last or (codex_last_message(thread_id) if thread_id else None)
+        job["prompt"] = handoff_note(CODEX, task, last, extra, cwd, busy_for, followup=bool(sub))
+        return hand_off(CODEX, job, busy_for, waits, order)
+
+
+def claude_instructions(opts):
+    """claude 参数里的系统提示（--system-prompt / --append-system-prompt 和它们的 -file 版本）：交给别家时写进任务里，
+    比如 delegate 对报告格式的要求。"""
+    parts = [opt_value(opts, "--system-prompt"), opt_value(opts, "--append-system-prompt")]
+    for name in ("--system-prompt-file", "--append-system-prompt-file"):
+        path = opt_value(opts, name)
+        if path:
+            with contextlib.suppress(OSError):
+                parts.append(Path(path).expanduser().read_text())
+    text = "\n\n".join(p.strip() for p in parts if p and p.strip())
+    return T("调用方的要求（原本写在系统提示里）：", "Instructions from the caller (originally in the system prompt):") \
+        + "\n" + text if text else None
+
+
+def claude_tool_rules(values):
+    """拆逗号或空格分隔的工具名，保留括号里的权限规则（比如 Bash(git log *)）。"""
+    rules = []
+    for value in values:
+        start = depth = 0
+        for i, c in enumerate(value):
+            if c == "(":
+                depth += 1
+            elif c == ")" and depth:
+                depth -= 1
+            elif not depth and (c == "," or c.isspace()):
+                if start < i:
+                    rules.append(value[start:i])
+                start = i + 1
+        if start < len(value):
+            rules.append(value[start:])
+    return rules
+
+
+def claude_handoff(opts, prompt, stdin_data, task, fmt, last, sink, busy_for, waits, codex_exclude=()):
+    """Claude 一直满：把任务整理成中立的样子（job）交给别家（hand_off）。返回接手方的结果；没交出去返回 None。"""
+    order = handoff_order(CLAUDE)  # 先看能不能交，再做准备
+    if not order:
+        return None
+    if fmt == "stream-json":
+        log(T("要的是 JSON 事件流（--output-format stream-json），别家的输出对不上，没有交给别家",
+              "Not handed to another provider: the caller wants the JSON event stream (--output-format stream-json), "
+              "which another provider can't produce"))
+        return None
+    if opt_value(opts, "--json-schema"):
+        log(T("回复要按 --json-schema 的格式，没有交给别家",
+              "Not handed to another provider: the reply has to follow --json-schema"))
+        return None
+    if has_option(opts, "--worktree") or any(o.startswith("-w") for o in opts):
+        log(T("Claude 任务用了 --worktree / -w，接手方无法确定实际工作目录，没有交给别家",
+              "Not handed to another provider: Claude used --worktree / -w and its checkout can't be determined"))
+        return None
+    # --restricted 把文件工具限在工作目录里；--settings 能带权限规则和钩子；--agent 的定义能限定工具：接手方都照不了
+    if "--restricted" in opts or has_option(opts, "--settings", "--agent"):
+        log(T("Claude 任务用了 --restricted、--settings 或 --agent，接手方保证不了同样的限制，没有交给别家",
+              "Not handed to another provider: the Claude task used --restricted, --settings or --agent, and the "
+              "receiver can't guarantee the same limits"))
+        return None
+    if has_option(opts, "--max-turns", "--max-budget-usd"):
+        log(T("Claude 任务限定了 --max-turns / --max-budget-usd，接手方没法遵守，没有交给别家",
+              "Not handed to another provider: the receiver can't keep to the task's --max-turns / --max-budget-usd"))
+        return None
+    delegate = task is not None  # 只有 delegate 入口会单独传自己的任务说明
+    task = task or prompt
+    if stdin_data and stdin_data.strip():
+        task = f"{task.strip()}\n\n<stdin>\n{stdin_data.rstrip()}\n</stdin>" if task and task.strip() else stdin_data
+    if not task or not task.strip():
+        log(T("没有任务原文可以交出去，没有交给别家", "Not handed to another provider: there's no task text to pass on"))
+        return None
+    mode = opt_value(opts, "--permission-mode")
+    bypass = mode == "bypassPermissions" or "--dangerously-skip-permissions" in opts
+    allow_opts = ("--allowedTools", "--allowed-tools")
+    deny_opts = ("--disallowedTools", "--disallowed-tools")
+    tool_values = multi_values(opts, "--tools")
+    tools = claude_tool_rules(tool_values)
+    allowed = claude_tool_rules(multi_values(opts, *allow_opts))
+    denied = [rule.partition("(")[0] for rule in claude_tool_rules(multi_values(opts, *deny_opts))]
+    restrict_tools = has_option(opts, "--tools") and tools != ["default"]
+    restrict_allow = has_option(opts, *allow_opts)
+    restricted = not delegate and has_option(opts, "--tools", *allow_opts, *deny_opts)
+    if restricted and ((restrict_tools and ("Read" not in tools or any(not s.strip() for s in tool_values)))
+                       or (restrict_allow and "Read" not in allowed)
+                       or any(fnmatchcase("Read", rule) for rule in denied)):
+        log(T("Claude 的工具限制无法保证接手方遵守原有的文件读取权限，没有交给别家",
+              "Not handed to another provider: Claude's tool restrictions prevent unrestricted file reads"))
+        return None
+    web_requested = "WebSearch" in allowed or (bypass and not restrict_allow)
+    web = web_requested and (not restrict_tools or "WebSearch" in tools) and \
+        not any(fnmatchcase(tool, rule) for tool in WEB_TOOLS for rule in denied)
+    effort, (want_sid, cont), cwd = opt_value(opts, "--effort"), resume_target(opts), os.getcwd()
+    job = {"cwd": cwd, "write": not restricted and (bypass or mode == "acceptEdits"), "web": web, "sink": sink,
+           "effort": effort if effort in DELEGATE_EFFORTS else None,
+           "add_dirs": [os.path.abspath(os.path.expanduser(d)) for d in multi_values(opts, "--add-dir")],
+           "persist": "--no-session-persistence" not in opts, "exclude": codex_exclude,
+           "prompt": handoff_note(CLAUDE, task, last, claude_instructions(opts), cwd, busy_for,
+                                  followup=bool(want_sid or cont))}
+    return hand_off(CLAUDE, job, busy_for, waits, order)
+
+
+def claude_takes_over(job, seat, waits):
+    """别家满了，Claude 席位接手（run_pool_claude：选席位、撞线换号照常）。权限只会比原来的更严：
+    只读 → Read / Grep / Glob；能写 → acceptEdits 加 Edit / Write。原任务开了联网搜索才给 WebSearch / WebFetch。
+    Bash、钩子和 MCP 一律禁用。"""
+    web = list(WEB_TOOLS) if job["web"] else []
+    no_web = [] if web else list(WEB_TOOLS)
+    args = ["-p", "--model", PROVIDERS[CLAUDE]["model"]()]
+    if job["effort"]:
+        args += ["--effort", job["effort"]]
+    edits = EDIT_TOOLS if job["write"] else ()
+    denied = ["Bash", "NotebookEdit", "mcp__*", *no_web]
+    settings = {"disableAllHooks": True}
+    if job["write"]:
+        args += ["--permission-mode", "acceptEdits"]
+        settings["permissions"] = {"blockWritesOutsideWorkingDirectories": True}
+    else:
+        denied.extend(EDIT_TOOLS)
+    args += ["--tools", ",".join([*READ_TOOLS, *edits, *web]), "--allowedTools", *READ_TOOLS, *web,
+             "--disallowedTools", *denied, "--strict-mcp-config", "--setting-sources", "",
+             "--settings", json.dumps(settings)]
+    if not job["persist"]:
+        args.append("--no-session-persistence")
+    if job["add_dirs"]:
+        args += ["--add-dir", *job["add_dirs"]]
+    info = {}
+    rc = run_pool_claude([*args, "--", job["prompt"]], emit=False, info=info, seat_hint=seat, waits=waits,
+                         handoff=False, cwd=job["cwd"], sink=job.get("sink"))
+    r = info.get("result") or {}
+    ok = rc == 0 and not r.get("is_error")  # 失败时 result 是报错，不当回复交出去
+    return {"rc": rc, "text": (str(r.get("result") or "") or None) if ok else None,
+            "seat": info.get("seat") or seat, "session": info.get("session_id"), "busy": bool(info.get("busy"))}
+
+
+def codex_takes_over(job, seat, waits):
+    """别家满了，Codex 席位接手（run_pool：选席位、撞线换号照常）。权限只会比原来的更严：原来能写（acceptEdits /
+    bypassPermissions / delegate）→ --sandbox workspace-write，否则 read-only；绝不 --dangerously-bypass-approvals-and-sandbox。
+    原任务能用 WebSearch / WebFetch 才开联网搜索。模型不指定（用 Codex 自己的默认）。"""
+    # Codex 会合并 TOML 表，单独传空 mcp_servers 清不掉席位配置。
+    opts = ["--sandbox", "workspace-write" if job["write"] else "read-only", "--skip-git-repo-check",
+            "--ignore-user-config", "-c", "mcp_servers={}", "-c", "features.plugins=false", "-c", "features.apps=false",
+            "-C", job["cwd"], "-c", 'web_search="live"' if job["web"] else 'web_search="disabled"']
+    if job["effort"]:
+        opts += ["-c", f'model_reasoning_effort="{job["effort"]}"']
+    if not job["persist"]:
+        opts.append("--ephemeral")
+    if job["write"]:  # --add-dir 是"另外能写的目录"；只读沙箱本来就能读
+        for d in job["add_dirs"]:
+            opts += ["--add-dir", d]
+    if PROVIDERS[CODEX]["model"]():
+        opts += ["-m", PROVIDERS[CODEX]["model"]()]
+    info = {}
+    rc = run_pool(opts, prompt=job["prompt"], final_only=True, emit=False, info=info, seat_hint=seat, waits=waits,
+                  handoff=False, sink=job.get("sink"), exclude=job.get("exclude", ()))
+    return {"rc": rc, "text": info.get("text") if rc == 0 else None,  # 失败时最后那句话不当回复交出去
+            "seat": info.get("seat") or seat, "session": info.get("session"), "busy": bool(info.get("busy")),
+            "seats": info.get("seats", ())}
+
+
+# 每一家：命令在哪（bin）、怎么认报错（classify：busy / limit / rate / auth / other）、怎么接手别家的一个任务
+# （takes_over(job, 席位, 重试间隔)）、接手时用什么模型（None：它自己的默认）。以后加一家就加一项。
+PROVIDERS = {
+    CODEX: {"label": "Codex", "bin": codex_path, "classify": classify, "takes_over": codex_takes_over,
+            "model": lambda: None},
+    CLAUDE: {"label": "Claude", "bin": claude_bin, "classify": classify_claude, "takes_over": claude_takes_over,
+             "model": lambda: os.environ.get("CODEX_POOL_FALLBACK_CLAUDE_MODEL") or "opus"},
+}
+
+
+def fallback_order(st, kind):
+    """kind 这一家一直满时，按什么顺序交给别家：状态文件里的 fallback.<kind>（[] 是关掉），没设就是其它每一家。"""
+    v = (st.get("fallback") or {}).get(kind)
+    if v is None:
+        return [k for k in PROVIDERS if k != kind]
+    return [k for k in v if k in PROVIDERS and k != kind]
+
+
+def receiver_seat(kind, exclude=()):
+    """kind 这一家现在能不能接手：(席位, None) 或 (None, 为什么不行)。选席位和平时一样（pick_seat）。"""
+    label = PROVIDERS[kind]["label"]
+    if not PROVIDERS[kind]["bin"]():
+        return None, T(f"找不到 {kind} 命令", f"the {kind} command isn't installed")
+    with locked_state() as st:
+        now = time.time()
+        names = seat_names(st, kind, "pool")
+        seat, ready = pick_seat(st, now, kind=kind, exclude=exclude), earliest_ready(st, kind, exclude)
+    if seat:
+        return seat, None
+    if not names:
+        return None, T(f"池子里没有 {label} 席位", f"there are no {label} seats in the pool")
+    if all(n in exclude for n in names):
+        return None, T(f"没有未参与实现的 {label} 席位可复查", f"no {label} seat other than the implementation seat(s) can review")
+    if ready is None:
+        return None, T(f"{label} 席位都没登录或被禁用了", f"no {label} seat is logged in and enabled")
+    return None, T(f"{label} 席位都在冷却，最早 {fmt_ts(ready)} 恢复",
+                   f"every {label} seat is cooling down (the first is back at {fmt_ts(ready)})")
+
+
+def handoff_order(origin):
+    """origin 这一家一直满时，按什么顺序交给别家。交不了（设了 CODEX_POOL_NO_FALLBACK、任务本身是接力过来的、
+    接力关着）返回 None，原因打在 stderr 上。准备交接（临时目录、diff）之前先问它。"""
+    olabel = PROVIDERS[origin]["label"]
+    if os.environ.get(NO_FALLBACK_ENV):
+        log(T(f"设了 {NO_FALLBACK_ENV}，不交给别家", f"{NO_FALLBACK_ENV} is set, so the task isn't handed to another provider"))
+        return None
+    if os.environ.get(HANDOFF_ENV):
+        log(T("这个任务是接力过来的，不再往下交", "This task was already handed over once, so it isn't handed on again"))
+        return None
+    with locked_state() as st:
+        order = fallback_order(st, origin)
+    if not order:
+        log(T(f"{olabel} 的接力关着（打开：codex-pool fallback {origin} on）",
+              f"Handoff is off for {olabel} (turn it on: codex-pool fallback {origin} on)"))
+        return None
+    return order
+
+
+def hand_off(origin, job, busy_for, waits, order):
+    """origin 这一家一直满：按接力顺序（handoff_order）交给下一家接着做。每家最多交一次；接手方那边也满，只按前
+    HANDOFF_BUSY_TRIES 个间隔再试，不再往下交，更不会交回来。返回接手方的结果 {rc, text, seat, session, busy, kind}；
+    一家都没交出去返回 None（原因已经打在 stderr 上）。"""
+    olabel = PROVIDERS[origin]["label"]
+    out = None
+    for kind in order:
+        label = PROVIDERS[kind]["label"]
+        seat, why = receiver_seat(kind, job.get("exclude", ()) if kind == CODEX else ())
+        if not seat:
+            log(T(f"没法交给 {label}：{why}", f"Can't hand the task to {label}: {why}"))
+            continue
+        model = PROVIDERS[kind]["model"]() or T("默认模型", "its default model")
+        log(T(f"→ {olabel} 满了 {busy_for}，交给 {label} 席位 {seat}（{model}）接着做",
+              f"→ {olabel} has been at capacity for {busy_for}; handing the task to {label} seat {seat} ({model})"))
+        os.environ[HANDOFF_ENV] = origin  # 接手方起的进程（比如它在 Bash 里调 codex exec）也不会再交出去
+        try:
+            out = dict(PROVIDERS[kind]["takes_over"](job, seat, waits[:HANDOFF_BUSY_TRIES]), kind=kind)
+        finally:
+            os.environ.pop(HANDOFF_ENV, None)
+        if not out["busy"]:
+            return out
+        log(T(f"✗ {label} 也满了", f"✗ {label} is at capacity too"))
+    return out
+
+
+FALLBACK_USAGE = "codex-pool fallback [codex|claude] [on|off|ORDER]"
+
+
+def fallback_line(st, kind, total):
+    """fallback 的一行：这一家的模型一直满时交不交给别家、交给谁。"""
+    label, order = PROVIDERS[kind]["label"], fallback_order(st, kind)
+    if not order:
+        return T(f"{label}：关 · 模型满了只在同一席位重试约 {total}，不交给别家",
+                 f"{label}: off · when its model is at capacity, it only retries on the same seat for about {total}")
+    names = " → ".join(PROVIDERS[k]["label"] for k in order)
+    return T(f"{label}：开 · 模型满了先在同一席位重试约 {total}，再交给 {names}",
+             f"{label}: on · when its model is at capacity, it retries on the same seat for about {total}, "
+             f"then hands the task to {names}")
+
+
+def cmd_fallback(a):
+    """fallback [codex|claude] [on|off|顺序]：某一家的模型一直满时，交不交给别家、按什么顺序（默认交给其它每一家）。"""
+    kind, mode = (a.kind or "").lower() or None, (a.mode or "").lower() or None
+    if kind in ("on", "off") and mode is None:
+        sys.exit(T(f"先写是哪一家：codex-pool fallback codex {kind}（或 claude {kind}）",
+                   f"Say which provider first: codex-pool fallback codex {kind} (or claude {kind})"))
+    if kind not in (None, *PROVIDERS):
+        sys.exit(T(f"不认识 {a.kind}：写 {' 或 '.join(PROVIDERS)}（{FALLBACK_USAGE}）",
+                   f"Unknown provider: {a.kind}. Use {' or '.join(PROVIDERS)} ({FALLBACK_USAGE})"))
+    order = None
+    if mode not in (None, "on", "off"):
+        order = list(dict.fromkeys(k.strip() for k in mode.split(",") if k.strip()))
+        others = ", ".join(k for k in PROVIDERS if k != kind)
+        if not order or any(k not in PROVIDERS or k == kind for k in order):
+            sys.exit(T(f"顺序里只能写别的几家（{others}），用逗号隔开；或者写 on / off（{FALLBACK_USAGE}）",
+                       f"The order may only name the other providers ({others}), comma-separated; or use on / off "
+                       f"({FALLBACK_USAGE})"))
+    total = fmt_dur(sum(busy_waits()))
+    with locked_state() as st:
+        if mode:
+            fb = st.setdefault("fallback", {})
+            if mode == "on":
+                fb.pop(kind, None)
+            else:
+                fb[kind] = [] if mode == "off" else order
+            if not fb:
+                st.pop("fallback")
+        lines = [fallback_line(st, k, total) for k in PROVIDERS if kind in (None, k)]
+    print("\n".join(lines))
+    if os.environ.get(NO_FALLBACK_ENV):
+        print(T(f"（现在设了 {NO_FALLBACK_ENV}：一律只重试、不交给别家）",
+                f"({NO_FALLBACK_ENV} is set right now: busy tasks only retry and are never handed over)"))
+    if not mode:
+        print(T("改：codex-pool fallback codex|claude on|off（或者写交给哪几家，逗号隔开）",
+                "Change it: codex-pool fallback codex|claude on|off (or name the providers to hand to, comma-separated)"))
 
 
 # ---------------- 管理命令 ----------------
@@ -3075,6 +3936,44 @@ def main(argv=None):
     p.add_argument("mode", nargs="?", metavar="on|off",
                    help=T("on 打开，off 关掉；不写就只看", "on or off; leave it out to just look"))
     p.set_defaults(fn=cmd_reserve_usual)
+
+    p = sub.add_parser(
+        "fallback",
+        help=T("模型一直满时，把任务交给另一家接着做（默认开：Codex ↔ Claude）",
+               "when a model stays at capacity, hand the task to the other provider (default: on, Codex <-> Claude)"),
+        description=T("服务商那边模型满了（Codex 的 \"Selected model is at capacity\"、Claude 的 529 Overloaded）不是"
+                      "账号额度的问题：不冷却、不换席位，在同一个席位、同一个模型上隔 30、60、90、120 秒重试（有会话就 "
+                      "resume 同一个会话）。约 5 分钟后还满，就交给另一家接着做：Codex 的任务交给 Claude 席位（opus），"
+                      "Claude 的任务（包括 delegate）交给 Codex 席位。跨公司接不上同一段会话，接手方只拿到一份精简的"
+                      "交接说明：原任务、最后一条助手消息、当前目录和 git 状态。Claude 接手时只有 Read / Grep / Glob，"
+                      "可写任务另给 Edit / Write（acceptEdits，限工作目录和 --add-dir）。禁用 Bash 和钩子，"
+                      "验证命令写进报告，由调用方运行。原任务开了实时联网搜索才给联网工具。"
+                      "每家最多接一次；接手方也满就隔 30、60 秒重试，再满就失败。"
+                      "只重试、不交接的任务：JSON 事件流、固定输出格式、Codex 的 --worktree / --remote、"
+                      "Claude 的 --worktree、--restricted、--settings、--agent、--max-turns、--max-budget-usd。"
+                      "CODEX_POOL_NO_FALLBACK=1 临时关掉，CODEX_POOL_BUSY_WAITS 改重试间隔。不带参数：看两家的设置。",
+                      "A model at capacity (Codex: \"Selected model is at capacity\"; Claude: 529 Overloaded) is the "
+                      "provider being busy, not the seat's quota: no cooldown, no seat switch. The same seat retries "
+                      "the same model after 30, 60, 90 and 120 s, resuming the same session. Still busy after about 5 "
+                      "minutes, the task goes to the other provider: a Codex task to a Claude seat (opus), a Claude "
+                      "task (delegate included) to a Codex seat. A session can't cross providers, so the receiver gets "
+                      "a short handoff note: the original task, the last assistant message, the folder and its git "
+                      "state. Claude receivers get Read / Grep / Glob. Writable tasks also get Edit / Write with "
+                      "acceptEdits, limited to the cwd and --add-dir paths. Bash and hooks are disabled. The receiver "
+                      "lists checks for the caller to run. Web tools require live web search in the source task. Each "
+                      "provider gets a task at most once. A busy receiver retries twice (after 30 and 60 s), then "
+                      "gives up. These tasks only retry: JSON event streams, fixed output schemas, Codex --worktree / "
+                      "--remote, and Claude --worktree, --restricted, --settings, --agent, --max-turns or "
+                      "--max-budget-usd. "
+                      "CODEX_POOL_NO_FALLBACK=1 turns it off for one command; CODEX_POOL_BUSY_WAITS changes the waits. "
+                      "No arguments: show both providers."))
+    p.add_argument("kind", nargs="?", metavar="codex|claude",
+                   help=T("哪一家的任务；不写就两家都看", "whose tasks; leave it out to see both"))
+    p.add_argument("mode", nargs="?", metavar="on|off|ORDER",
+                   help=T("on 打开（交给其它每一家），off 关掉（只重试），或者写交给哪几家（逗号隔开）；不写就只看",
+                          "on (hand to every other provider), off (retry only), or the providers to hand to, "
+                          "comma-separated; leave it out to just look"))
+    p.set_defaults(fn=cmd_fallback)
 
     p = sub.add_parser("lang", help=T("查看 / 设置输出语言（默认跟随系统）", "show / set the output language (default: follow the system)"))
     p.add_argument("mode", nargs="?", choices=["auto", "zh", "en"])

@@ -48,6 +48,7 @@ Every feature works on its own, and the logins you already use can join as they 
 | Feature | What you get |
 |---|---|
 | 🔁 **Fail over, keep going** | On a usage limit, the seat cools down until its **real** reset time (a 429 cools it down for 2 minutes). The session moves to the next seat and the task continues there with `resume`, so nothing starts over (a `codex review` simply runs again). Works for `codex exec` / `codex review` and `claude -p`. |
+| 🚦 **Model busy? Wait, then switch provider** | "Selected model is at capacity" or Claude's 529 Overloaded isn't your quota, so no seat cools down: the same seat retries for about 5 minutes, resuming the same session. Still busy? A Codex task goes to a Claude seat and a Claude task to a Codex seat, with a short handoff note, and permissions never get looser ([details](#-model-at-capacity-retry-then-switch-provider)). |
 | 💬 **Claude Code, interactively** | `codex-pool claude` starts Claude Code on the Claude account with the most quota to spare. Hit a limit mid-chat? Exit, run `codex-pool claude -c`, and the **same conversation** continues on another account. |
 | ⚖️ **Quota-aware balancing** | Seats are scored *weekly % left ÷ hours until the weekly reset*. **Quota that's about to expire gets used first**, so your accounts drain together instead of one running empty early. |
 | 🛟 **A reserve seat for your apps** | Make the account you also use in the Claude or ChatGPT app a reserve seat (`--reserve`). The pool still draws on its weekly quota before that expires, less eagerly than on other seats, and once its 5-hour window is under 50% it leaves the seat alone unless no other seat of its kind is available, so you keep room to work in the app. Or let the reserve follow your usual login (`codex-pool reserve-usual claude on`): whichever seat is on the same account as your usual login becomes the reserve seat, even after you switch accounts. |
@@ -69,6 +70,9 @@ flowchart TD
     P -->|"usage limit / 429"| C["seat A cools down<br/>until its real reset time<br/>(after a 429: 2 minutes)"]
     C -->|"session copied over, resumed"| Q["seat B finishes the task"]
     Q --> D
+    P -->|"model at capacity"| B["seat A retries for about 5 minutes,<br/>same session"]
+    B -->|"still busy"| H["the other provider's seat<br/>takes over (Codex ↔ Claude)"]
+    H --> D
 ```
 
 The scheduled priming job:
@@ -207,6 +211,7 @@ Each seat should be a different account. A login binds whichever account the bro
 | `codex-pool prime [NAME…] [--dry-run] [--force] [--no-claude]` | Start idle 5-hour windows now. `--dry-run` only says what it would do; `--force` sends even if a window is already running |
 | `codex-pool strategy [balance\|order]` | Seat selection: quota-balanced (default) or the order seats were added in |
 | `codex-pool reserve-usual [claude\|codex] [on\|off]` | Reserve follows your usual login: when it's on for a kind, any seat of that kind on the same account as your usual login is a reserve seat (details under *Picking a seat* below). Off by default. Without `on` / `off` it only shows: the setting, which account your usual login is on, and which seat that keeps in reserve |
+| `codex-pool fallback [codex\|claude] [on\|off\|ORDER]` | Whether a task whose model stays at capacity goes to the other provider ([details](#-model-at-capacity-retry-then-switch-provider)). On by default; `off` keeps that provider's tasks on retries only; ORDER names the providers to hand to, comma-separated. Without `on` / `off` it only shows the setting |
 | `codex-pool lang [auto\|zh\|en]` | Output language: follow the system (default), or pin Chinese / English |
 | `codex-pool reset [NAME…]` | Clear cooldown / disabled flags |
 
@@ -234,6 +239,10 @@ Options combine (`sh install.sh --shim --claude-shim --prime`), and running it a
 | `CODEX_POOL_NO_CLIPBOARD` | `1`: Claude logins leave your clipboard alone (the link is still printed) |
 | `CODEX_POOL_DELEGATE_MODEL` / `CODEX_POOL_DELEGATE_EFFORT` | The model and effort `delegate` uses (default `opus` / `max`); `--model` / `--effort` override them per call |
 | `CODEX_POOL_DELEGATE` | Set to `1` for a delegate's Claude session; `codex-pool delegate` refuses to run while it's set |
+| `CODEX_POOL_BUSY_WAITS` | Seconds to wait before each retry when the model is at capacity, comma-separated (default `30,60,90,120`) |
+| `CODEX_POOL_NO_FALLBACK` | `1`: a task whose model stays at capacity only retries and never goes to the other provider |
+| `CODEX_POOL_FALLBACK_CLAUDE_MODEL` | The model a Claude seat takes a Codex task over with (default `opus`) |
+| `CODEX_POOL_HANDOFF` | Set for a task that was handed over (and the commands it starts); such a task is never handed on again |
 
 The scheduled job doesn't read your shell profile: `sh install.sh --prime` records your `PATH` and `CODEX_POOL_ROOT` for it, plus `CODEX_BIN` / `CLAUDE_BIN` if they're set when you run it.
 
@@ -325,6 +334,7 @@ codex-pool delegate --resume 3f2c9a1e-… "Also update the README"
 - **Model and effort:** `opus` at `max` effort, unless you set `CODEX_POOL_DELEGATE_MODEL` / `CODEX_POOL_DELEGATE_EFFORT` or pass `--model` / `--effort` (`low`, `medium`, `high`, `xhigh` or `max`).
 - **Start it in the background.** A big task takes a while, and Claude Code's Bash tool stops a foreground command after 2 minutes by default. The session id goes to stderr as soon as the delegate starts. If it's interrupted anyway (Ctrl-C, or the SIGTERM a timeout sends), its Claude Code stops too, the log is kept, and `--resume ID` picks the work up again.
 - **The exit code is the delegate's own:** 0 when it finished, 75 when every Claude seat is cooling down, 130 when it was interrupted.
+- **If Claude's model stays at capacity,** a Codex seat takes the task over in a `workspace-write` sandbox, with the same report format, and the summary gets one more line saying so ([details](#-model-at-capacity-retry-then-switch-provider)).
 
 **What a delegate may do without asking.** It runs with `--permission-mode acceptEdits`: it edits files and **runs Bash commands without asking you**, so tests and builds run unattended. The only exceptions are commands that publish, send or escalate, which are always denied: `git push`, `git commit`, `git tag`, `gh`, `sudo`, `rm -rf`, `npm` / `yarn` / `pnpm` / `cargo publish`, `twine upload`, `gem push`, `docker push`, `osascript`, `mail` / `sendmail`. `--allow-git` lifts only the `git commit` / `git tag` denial; `--add-dir DIR` gives it one more folder to work in. It's started with `--strict-mcp-config` and no MCP config, so your MCP servers (Slack, mail and the like) aren't loaded. These are Claude Code permission rules matched against the start of a command, not a sandbox (`git -C repo push`, or a script that pushes, would get through), so delegate only in folders where you'd let Claude Code work unattended, and read the diff before you commit.
 
@@ -341,6 +351,33 @@ codex-pool delegate --resume 3f2c9a1e-… "Also update the README"
 - Follow up with `codex-pool delegate --resume ID "…"`. Don't redo or re-review its work; add `--review` only for risky changes.
 - If CODEX_POOL_DELEGATE is set, you are the delegate: never delegate, do the task yourself.
 ```
+
+## 🚦 Model at capacity: retry, then switch provider
+
+Sometimes the provider itself is out of capacity. Codex may say "Selected model is at capacity" or "Flex capacity unavailable." Claude may report `API Error: 529 … Overloaded`. The task stays on its seat while it retries.
+
+- **Same seat, same model, same session.** It retries after 30, 60, 90 and 120 seconds (about 5 minutes), resuming the session where it stopped. A busy error never counts as a failed resume, so a session is never thrown away to start over. If resuming after a busy error fails for another reason (Codex can't resume a `--worktree` session, for example), the task stops and the log names the session it kept.
+- **Still busy, the other provider takes over.** A Codex task (`codex exec`, `codex review`, `codex-pool run`) goes to a Claude seat on `opus`; a Claude task (`claude -p`, `run --claude`, `delegate`) to a Codex seat on its default model. The seat is picked as usual. If no seat of that kind is ready (none added, none logged in, all cooling down), the task fails and the log says why. Reasoning effort carries over (Codex `ultra` becomes Claude `max`).
+- **A short handoff note, not the conversation.** A session can't cross providers, so the receiver gets only the original task, a line saying why it was handed over, the last assistant message (at most 2,000 characters), the folder, branch, `git status --short` and `git diff --stat`, and an instruction to check the workspace first and continue where it stopped without redoing finished steps.
+- **Once, no ping-pong.** Each provider gets a task at most once. A receiver that's busy too retries twice (after 30 and 60 seconds), then the task fails, the log says both are at capacity, and you get what the original tool would have printed.
+- **The output looks like the original tool's.** `codex exec` prints the final reply on stdout and writes it to the `-o` file; `claude -p` gives its usual text or `json` (`json` keeps the usual fields and adds `codex_pool_handoff`, naming the receiver's seat and session); a delegate prints its usual report plus a line saying who took over. The exit code is the receiver's, and so is the success or error status.
+- **Some tasks only retry.** This includes JSON event streams (`codex exec --json`, `claude -p --output-format stream-json`), fixed output schemas (`--output-schema`, `--json-schema`), Codex tasks in a managed worktree or on a remote app server (`--worktree`, `--remote`), Claude worktree tasks (`--worktree` / `-w`), Claude tasks with limits the receiver can't keep (`--restricted`, `--settings`, `--agent`, `--max-turns`, `--max-budget-usd`), and `codex review` with only custom instructions. The log gives the reason. A delegate review handed to Codex also requires a seat that did not work on implementation.
+
+**Permissions only get stricter:**
+
+| The task ran as | The receiver gets |
+|---|---|
+| Codex, read-only sandbox, or no sandbox given | Claude with only `Read`, `Grep` and `Glob`, plus `WebSearch` / `WebFetch` if Codex had live web search on (`--search` or `web_search="live"`; `cached` doesn't count) |
+| Codex, `workspace-write`, `danger-full-access` or `--dangerously-bypass-approvals-and-sandbox` | Claude with `Read`, `Grep`, `Glob`, `Edit` and `Write`. `acceptEdits` limits writes to the working directory and `--add-dir` paths. Web tools require live web search in the original task |
+| Claude with `acceptEdits` or `bypassPermissions` and no explicit tool flags, or a delegate | Codex with `--sandbox workspace-write` |
+| Claude with explicit tool flags outside delegate | Codex with `--sandbox read-only` if the original task permits unrestricted file reads. Otherwise the task only retries |
+| Claude in any other mode | Codex with `--sandbox read-only` |
+
+Claude receivers have no Bash or user/project hooks. Their report lists any checks, such as tests, for the caller to run. Codex receivers skip the seat's user configuration to avoid inheriting MCP servers and explicitly disable web search when the original task had no web access. Session persistence opt-outs carry over in both directions. For a Claude task, only its command-line flags are read: permission rules and hooks in Claude's settings files don't carry over to a Codex receiver.
+
+`-C` and `--add-dir` carry over. A source sandbox set only in `config.toml` counts as read-only for handoff. For `codex review --uncommitted`, the receiver gets separate staged and unstaged diffs and the repository-wide untracked file list, with an omitted-file count if the list is too long. `--base X` uses `git diff X...HEAD` and `--commit SHA` uses `git show SHA`.
+
+**Change it or turn it off:** `codex-pool fallback` shows the setting, `codex-pool fallback codex off` (or `claude off`) keeps that provider's tasks on retries only, and `on` turns it back on. `CODEX_POOL_NO_FALLBACK=1` turns it off for one command, `CODEX_POOL_BUSY_WAITS="10,20"` changes the waits, and `CODEX_POOL_FALLBACK_CLAUDE_MODEL=sonnet` changes the model a Claude seat takes over with.
 
 ## ⏰ Priming and the wake schedule
 
@@ -397,7 +434,7 @@ Uninstalling never deletes the folder you cloned. Remove it yourself when you're
 
 ## 🛠 How it was built
 
-This project grew step by step out of one long conversation with [Claude Code](https://claude.com/claude-code). Every stage is preserved in the commit history and tags (`v0.1` → `v2.0.2`), including the wrong turn along the way (early commit messages are in Chinese):
+This project grew step by step out of one long conversation with [Claude Code](https://claude.com/claude-code). Every stage is preserved in the commit history and tags (`v0.1` → `v2.1.0`), including the wrong turn along the way (early commit messages are in Chinese):
 
 | Version | What changed |
 |---|---|
@@ -419,6 +456,7 @@ This project grew step by step out of one long conversation with [Claude Code](h
 | v2.0 | **Generalized.** Any number of Codex *and* Claude Code seats; every feature usable on its own (`add` / `remove`, `--home default`, `--no-pool`, `--no-prime`); Claude pooling: `claude -p` failover with session handoff, the `codex-pool claude` launcher with `-c` across accounts, the claude shim. 1.x state upgrades automatically |
 | v2.0.1 | **Safer logins, reserve seats, fewer setup surprises.** Claude logins no longer open your everyday browser: the link goes to the clipboard and the terminal for a private window (`--open-browser` keeps the old way). Logging a seat into an account another seat already uses warns right away, and logging in again clears the old account's quota, cooldown and prime schedule. `add --reserve` keeps a seat for when no other seat is available, e.g. the account you use in the apps, and changing an existing seat with `add` no longer needs `--claude`. New Codex seats inherit `~/.codex/config.toml` and link `AGENTS.md`, prompts, skills and rules; Claude seats also link `keybindings.json` and `plugins/`. The scheduled job records your `PATH` (and `CODEX_BIN` / `CLAUDE_BIN` / `CODEX_POOL_ROOT`), and a missing codex / claude is reported as such instead of as "offline" / "not logged in". The codex shim, like the claude shim, now falls back to `~/.codex-pool/bin` when `~/.local/bin` holds your own CLI; `uninstall.sh --purge` logs out the Claude seats it created; the wake scripts' comments point to the right paths |
 | v2.0.2 | **Reserve seats guard their 5-hour window; reserve can follow your usual login; Claude sessions can delegate.** A reserve seat now takes part in the balancing at half its score, so its weekly quota doesn't just expire unused, and is kept for you only while its 5-hour window has under 50% left (it's still the last resort when no other seat is available); `limits` shows it as `(reserve ×0.5)` or says why it's kept. The new `codex-pool reserve-usual claude\|codex on` (off by default) makes whichever seat is on the same account as your usual login a reserve seat, read afresh by every command, so switching accounts moves the reserve with no other command; seats marked `--reserve` stay reserve. `status` marks these seats `reserve (your usual login)` and says which account your usual login is on. The README now recommends one seat per account, not `--home default`, if you switch accounts in the Claude or ChatGPT app. The new `codex-pool delegate "brief"` lets a Claude session hand a big task to another Claude seat and get back only a short report and a summary line (the full run is logged in `delegate-logs/`); it fails over like any pooled task, takes follow-ups with `--resume`, can have a second seat review the changes (`--review`), always denies publishing commands such as `git push`, and can't be nested |
+| v2.1.0 | **A busy model is waited out, then handed to the other provider.** "Selected model is at capacity", "Policy-restricted capacity is unavailable" and Claude's 529 Overloaded are now told apart from usage limits: no cooldown, no seat switch, and the same seat retries the same model for about 5 minutes, resuming the same session (before, these errors failed the task, and one during a resume made it start over). Still busy, a Codex task goes to a Claude seat (`opus`) and a Claude task, delegates included, to a Codex seat, with a short handoff note instead of the transcript. Permissions only get stricter (read-only stays read-only; nothing gets `bypassPermissions` or `--dangerously-bypass-approvals-and-sandbox`), each provider gets a task at most once, and tasks whose output or limits can't carry over (a JSON event stream, a worktree, `--max-turns`…) only retry. The new `codex-pool fallback` turns it off per provider; `CODEX_POOL_NO_FALLBACK=1` for one command |
 
 ## ❓ FAQ
 
